@@ -20,7 +20,7 @@ export function newId() {
 }
 
 /** Task shape:
- *  { id, title, notes, status: todo|wip|scheduled|done, context: contextId|'',
+ *  { id, title, notes, status: todo|wip|scheduled|done, contexts: [contextId, ...],
  *    pinnedDates: ['YYYY-MM-DD', ...], createdAt, updatedAt, completedAt } */
 export function normalizeTask(t = {}) {
   const now = Date.now();
@@ -29,7 +29,10 @@ export function normalizeTask(t = {}) {
     title: String(t.title ?? ''),
     notes: String(t.notes ?? ''),
     status: STATUSES.includes(t.status) ? t.status : 'todo',
-    context: typeof t.context === 'string' ? t.context : '',
+    // `contexts` (array) replaced the older single `context` field; old tasks are read as one context.
+    contexts: Array.isArray(t.contexts)
+      ? [...new Set(t.contexts.filter((c) => typeof c === 'string' && c))]
+      : typeof t.context === 'string' && t.context ? [t.context] : [],
     pinnedDates: Array.isArray(t.pinnedDates)
       ? [...new Set(t.pinnedDates.filter((d) => DATE_RE.test(d)))].sort()
       : [],

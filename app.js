@@ -73,8 +73,15 @@ let data = { tasks: [], contexts: [] };
 let ready = false;
 
 const ctxById = (id) => data.contexts.find((c) => c.id === id);
-const hasCtx = (t) => !!ctxById(t.context);
-const inCtx = (t) => ui.ctx === 'all' || (ui.ctx === 'none' ? !hasCtx(t) : t.context === ui.ctx);
+const taskCtxs = (t) => t.contexts.map(ctxById).filter(Boolean); // known contexts, in order
+const hasCtx = (t) => taskCtxs(t).length > 0;
+const ctxColor = (t, fallback = 'transparent') => taskCtxs(t)[0]?.color || fallback;
+const inCtx = (t) => ui.ctx === 'all' || (ui.ctx === 'none' ? !hasCtx(t) : t.contexts.includes(ui.ctx));
+const ctxTags = (t, skip) =>
+  taskCtxs(t)
+    .filter((c) => c.id !== skip)
+    .map((c) => `<span class="ctx-tag" style="--c:${esc(c.color)}">${esc(c.name)}</span>`)
+    .join('');
 const taskById = (id) => data.tasks.find((t) => t.id === id);
 const STATUS_ORDER = { wip: 0, todo: 1, scheduled: 2, done: 3 };
 const nextPin = (t) => t.pinnedDates.find((d) => d >= today()) || null;
@@ -166,7 +173,8 @@ function renderCtxBar() {
   let none = 0;
   for (const t of data.tasks) {
     if (t.status === 'done') continue;
-    if (hasCtx(t)) counts[t.context] = (counts[t.context] || 0) + 1;
+    const cs = taskCtxs(t);
+    if (cs.length) cs.forEach((c) => (counts[c.id] = (counts[c.id] || 0) + 1));
     else none++;
   }
   if (ui.ctx !== 'all' && ui.ctx !== 'none' && !ctxById(ui.ctx)) ui.ctx = 'all';
@@ -219,15 +227,14 @@ function dateChips(t) {
 }
 
 function taskRow(t, opts = {}) {
-  const c = ctxById(t.context);
-  return `<li class="task s-${t.status}" style="--c:${esc(c?.color || 'transparent')}">
+  return `<li class="task s-${t.status}" style="--c:${esc(ctxColor(t))}">
     <button class="check" data-action="toggle-done" data-id="${t.id}" aria-label="${
       t.status === 'done' ? 'Mark not done' : 'Mark done'
     }"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>
     <div class="task-main" data-action="open" data-id="${t.id}">
       <div class="task-title">${esc(t.title)}</div>
       <div class="task-meta">
-        ${ui.ctx === 'all' && c ? `<span class="ctx-tag">${esc(c.name)}</span>` : ''}
+        ${ctxTags(t, ui.ctx)}
         ${opts.dates === false ? '' : dateChips(t)}
         ${t.notes ? '<span class="note-ind" title="Has notes">≡</span>' : ''}
       </div>
@@ -289,7 +296,7 @@ function viewTasks() {
     <div class="pane-head">
       <h2>All tasks${esc(ctxHint())}</h2>
     </div>
-    ${quickAdd('qa-tasks', `Add a task${ctxHint()}…  (tip: @context)`, 'tasks')}
+    ${quickAdd('qa-tasks', `Add a task${ctxHint()}…  (tip: @home @phone)`, 'tasks')}
     <div class="toolbar">
       <div class="filters">${filters}</div>
       <input id="search" class="search" type="search" placeholder="Search" value="${esc(ui.search)}" autocomplete="off" />
@@ -390,15 +397,12 @@ function viewCalendar() {
     const chips = list
       .slice(0, MAX)
       .map((t) => {
-        const c = ctxById(t.context);
-        return `<div class="cal-chip s-${t.status}" draggable="true" data-action="open" data-id="${t.id}" data-from="${d}" style="--c:${esc(
-          c?.color || '#9a9a9a',
-        )}" title="${esc(t.title)}">${esc(t.title)}</div>`;
+        return `<div class="cal-chip s-${t.status}" draggable="true" data-action="open" data-id="${t.id}" data-from="${d}" style="--c:${esc(ctxColor(t, '#9a9a9a'))}" title="${esc(t.title)}">${esc(t.title)}</div>`;
       })
       .join('');
     const dots = list
       .slice(0, 5)
-      .map((t) => `<i class="${t.status === 'done' ? 'd' : ''}" style="--c:${esc(ctxById(t.context)?.color || '#9a9a9a')}"></i>`)
+      .map((t) => `<i class="${t.status === 'done' ? 'd' : ''}" style="--c:${esc(ctxColor(t, '#9a9a9a'))}"></i>`)
       .join('');
     grid += `<div class="cal-cell ${out ? 'out' : ''} ${d === t0 ? 'today' : ''} ${d < t0 ? 'pastday' : ''}" data-action="goto-day" data-date="${d}" data-drop="${d}">
       <div class="cal-num">${parseYmd(d).getDate()}</div>
@@ -470,20 +474,20 @@ function deleteTask(id) {
   toast(`Deleted: ${t.title}`, { label: 'Undo', fn: () => store.addTask(t) });
 }
 function parseQuick(text) {
-  // "@work buy cables" → context work
-  let context = null;
+  // "@work @phone call the bank" → contexts [work, phone]
+  const contexts = [];
   const title = text
     .replace(/(^|\s)@(\S+)/g, (m, sp, name) => {
       const c = data.contexts.find((x) => x.name.toLowerCase().replace(/\s+/g, '') === name.toLowerCase() || x.id === name.toLowerCase());
-      if (c && !context) {
-        context = c.id;
+      if (c) {
+        if (!contexts.includes(c.id)) contexts.push(c.id);
         return sp;
       }
       return m;
     })
     .replace(/\s+/g, ' ')
     .trim();
-  return { title, context };
+  return { title, contexts };
 }
 
 // ── Popover (status menu, account menu) ─────────────────────
@@ -525,7 +529,7 @@ function openEditor(id, preset = {}) {
     draft = structuredClone(t);
   } else {
     const ctx = ui.ctx !== 'all' && ui.ctx !== 'none' ? ui.ctx : '';
-    draft = normalizeTask({ title: '', context: ctx, ...preset });
+    draft = normalizeTask({ title: '', contexts: ctx ? [ctx] : [], ...preset });
   }
   const anchor = draft.pinnedDates.find((d) => d >= today()) || draft.pinnedDates[0] || preset.anchor || today();
   ed = { id, draft, month: anchor.slice(0, 7) };
@@ -540,8 +544,8 @@ function openEditor(id, preset = {}) {
       <textarea id="ed-notes" placeholder="Notes" rows="3">${esc(draft.notes)}</textarea>
       <label class="field-label">Status</label>
       <div class="seg" id="ed-status"></div>
-      <label class="field-label" for="ed-ctx">Context</label>
-      <select id="ed-ctx"></select>
+      <label class="field-label">Contexts</label>
+      <div class="ctx-pick" id="ed-ctx"></div>
       <label class="field-label">Pinned days</label>
       <div id="ed-pins"></div>
       <div class="sheet-foot">
@@ -554,7 +558,6 @@ function openEditor(id, preset = {}) {
   renderEditorDynamic();
   $('#ed-title', dlg).addEventListener('input', (e) => (ed.draft.title = e.target.value));
   $('#ed-notes', dlg).addEventListener('input', (e) => (ed.draft.notes = e.target.value));
-  $('#ed-ctx', dlg).addEventListener('change', (e) => (ed.draft.context = e.target.value));
   dlg.showModal();
   if (!id) $('#ed-title', dlg).focus();
   else dlg.querySelector('[data-ed="close"]').focus();
@@ -568,11 +571,15 @@ function renderEditorDynamic() {
     (s) => `<button type="button" class="s-${s} ${d.status === s ? 'on' : ''}" data-ed="status" data-status="${s}">${STATUS_LABELS[s]}</button>`,
   ).join('');
 
-  const sel = $('#ed-ctx', dlg);
-  sel.innerHTML =
-    `<option value="">No context</option>` +
-    data.contexts.map((c) => `<option value="${esc(c.id)}" ${c.id === d.context ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
-  if (d.context && !ctxById(d.context)) sel.value = '';
+  $('#ed-ctx', dlg).innerHTML =
+    data.contexts
+      .map(
+        (c) =>
+          `<button type="button" class="ctx-chip ${d.contexts.includes(c.id) ? 'on' : ''}" style="--c:${esc(c.color)}" data-ed="toggle-ctx" data-ctx="${esc(
+            c.id,
+          )}" aria-pressed="${d.contexts.includes(c.id)}"><span class="dot"></span>${esc(c.name)}</button>`,
+      )
+      .join('') || '<span class="muted">No contexts yet — add some with “Edit” in the top bar.</span>';
 
   // mini multi-select calendar
   const ym = ed.month;
@@ -625,6 +632,12 @@ function onEditorClick(e) {
       d.status = b.dataset.status;
       renderEditorDynamic();
       break;
+    case 'toggle-ctx': {
+      const id = b.dataset.ctx;
+      d.contexts = d.contexts.includes(id) ? d.contexts.filter((x) => x !== id) : [...d.contexts, id];
+      renderEditorDynamic();
+      break;
+    }
     case 'toggle-day': {
       const x = b.dataset.date;
       editorPins(d.pinnedDates.includes(x) ? d.pinnedDates.filter((y) => y !== x) : [...d.pinnedDates, x]);
@@ -661,7 +674,7 @@ function saveEditor() {
     const patch = {
       title: d.title,
       notes: d.notes,
-      context: d.context,
+      contexts: d.contexts.filter(ctxById),
       pinnedDates: d.pinnedDates,
       ...statusPatch(t || d, d.status),
     };
@@ -688,7 +701,7 @@ function openContexts() {
   $('#contexts').showModal();
 }
 function renderContexts() {
-  const usage = (id) => data.tasks.filter((t) => t.context === id).length;
+  const usage = (id) => data.tasks.filter((t) => t.contexts.includes(id)).length;
   $('#contexts').innerHTML = `
     <form method="dialog" class="sheet-body" id="ctx-form">
       <div class="sheet-head"><h2>Contexts</h2><button type="button" class="icon-btn" data-cx="close" aria-label="Close">✕</button></div>
@@ -723,8 +736,8 @@ function onContextsClick(e) {
   }
   if (b.dataset.cx === 'del') {
     const i = Number(b.dataset.i);
-    const n = data.tasks.filter((t) => t.context === ctxDraft[i].id).length;
-    if (n && !confirm(`${n} task(s) use "${ctxDraft[i].name}". They'll move to "No context". Delete it?`)) return;
+    const n = data.tasks.filter((t) => t.contexts.includes(ctxDraft[i].id)).length;
+    if (n && !confirm(`${n} task(s) use "${ctxDraft[i].name}". They'll lose this context (and move to "No context" if it was their only one). Delete it?`)) return;
     ctxDraft.splice(i, 1);
     renderContexts();
   }
@@ -745,10 +758,9 @@ function renderPicker() {
     .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
   const rows = list
     .map((t) => {
-      const c = ctxById(t.context);
-      return `<li><button type="button" class="pick-row" data-pick="${t.id}" style="--c:${esc(c?.color || 'transparent')}">
+      return `<li><button type="button" class="pick-row" data-pick="${t.id}" style="--c:${esc(ctxColor(t))}">
         <span class="pick-title">${esc(t.title)}</span>
-        <span class="task-meta">${c ? `<span class="ctx-tag">${esc(c.name)}</span>` : ''}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</span>
+        <span class="task-meta">${ctxTags(t)}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</span>
       </button></li>`;
     })
     .join('');
@@ -929,14 +941,16 @@ function bindChrome() {
     if (!form) return;
     e.preventDefault();
     const input = form.querySelector('input');
-    const { title, context } = parseQuick(input.value);
+    const { title, contexts } = parseQuick(input.value);
     if (!title) return;
-    const ctx = context ?? (ui.ctx !== 'all' && ui.ctx !== 'none' ? ui.ctx : '');
+    const current = ui.ctx !== 'all' && ui.ctx !== 'none' ? [ui.ctx] : [];
+    const ctxs = contexts.length ? contexts : current;
     const isDay = form.dataset.mode === 'day';
-    store.addTask({ title, context: ctx, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
+    store.addTask({ title, contexts: ctxs, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
     ui.drafts[input.id] = '';
     input.value = '';
-    if (context && ui.ctx !== 'all' && context !== ui.ctx) toast(`Added to ${ctxById(context)?.name}`);
+    if (current.length && contexts.length && !contexts.includes(ui.ctx))
+      toast(`Added to ${contexts.map((id) => ctxById(id)?.name).join(', ')}`);
   });
 
   view.addEventListener('input', (e) => {
