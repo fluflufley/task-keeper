@@ -64,7 +64,12 @@ const ui = {
   statuses: ls.get('tk.statuses', ['wip', 'todo', 'scheduled']),
   search: '',
   drafts: {},
+  calSide: ls.get('tk.calSide', true), // task panel beside the calendar
+  calSideMode: ls.get('tk.calSideMode', 'unplanned'), // unplanned | open | all
+  calQ: '',
+  calSel: null, // task picked in the panel; clicking days toggles its pins
 };
+let dragInfo = null; // { id, from } while dragging a task
 let lastToday = today();
 let store = null;
 let auth = null;
@@ -379,6 +384,8 @@ function viewCalendar() {
   const offset = Math.round((parseYmd(first) - parseYmd(start)) / 864e5);
   const cells = Math.ceil((offset + dim) / 7) * 7;
   const t0 = today();
+  const sel = ui.calSel ? taskById(ui.calSel) : null;
+  if (!sel) ui.calSel = null;
 
   const byDate = {};
   for (const t of data.tasks) {
@@ -404,23 +411,76 @@ function viewCalendar() {
       .slice(0, 5)
       .map((t) => `<i class="${t.status === 'done' ? 'd' : ''}" style="--c:${esc(ctxColor(t, '#9a9a9a'))}"></i>`)
       .join('');
-    grid += `<div class="cal-cell ${out ? 'out' : ''} ${d === t0 ? 'today' : ''} ${d < t0 ? 'pastday' : ''}" data-action="goto-day" data-date="${d}" data-drop="${d}">
+    grid += `<div class="cal-cell ${out ? 'out' : ''} ${d === t0 ? 'today' : ''} ${sel?.pinnedDates.includes(d) ? 'sel-on' : ''}" data-action="goto-day" data-date="${d}" data-drop="${d}">
       <div class="cal-num">${parseYmd(d).getDate()}</div>
       <div class="cal-items">${chips}${list.length > MAX ? `<div class="cal-more">+${list.length - MAX} more</div>` : ''}</div>
       <div class="cal-dots">${dots}</div>
     </div>`;
   }
 
-  return `<div class="pane wide">
+  const banner = sel
+    ? `<div class="sel-banner"><span>Pick days to pin <b>${esc(sel.title)}</b> — pick a pinned day again to unpin it.</span>
+        <button class="btn small primary" data-action="cal-select-done">Done</button></div>`
+    : '';
+  return `<div class="pane wide ${ui.calSide ? 'with-side' : ''}">
+   <div class="cal-layout">
+    ${ui.calSide ? calSidePanel(sel) : ''}
+    <div class="cal-main ${sel ? 'selecting' : ''}">
     <div class="pane-head day-head">
+      ${ui.calSide ? '' : '<button class="btn small" data-action="cal-side-toggle" title="Show the task panel">☰ Tasks</button>'}
       <button class="icon-btn" data-action="cal-shift" data-n="-1" aria-label="Previous month">‹</button>
       <div class="day-title"><h2>${esc(fmtMonth(ym))}</h2><div class="sub">${esc(ctxHint().replace(' in ', '') || 'All contexts')}</div></div>
       <button class="icon-btn" data-action="cal-shift" data-n="1" aria-label="Next month">›</button>
       ${ym !== t0.slice(0, 7) ? '<button class="btn small" data-action="cal-today">Today</button>' : ''}
     </div>
+    ${banner}
     <div class="cal">${head}${grid}</div>
-    <p class="hint desktop-only">Click a day to open it. Drag a task to move it to another day — hold <kbd>Alt</kbd> or <kbd>Ctrl</kbd> while dropping to pin it to that day as well.</p>
+    <p class="hint desktop-only">Drag tasks from the panel onto days. Drag a task between days to move it — hold <kbd>Alt</kbd> or <kbd>Ctrl</kbd> to pin it to the new day as well — or drag it back to the panel to unpin it.</p>
+    </div>
+   </div>
   </div>`;
+}
+
+function calSidePanel(sel) {
+  const t0 = today();
+  const q = ui.calQ.trim().toLowerCase();
+  const mode = ui.calSideMode;
+  const list = data.tasks
+    .filter(inCtx)
+    .filter((t) => mode === 'all' || t.status !== 'done')
+    .filter((t) => mode !== 'unplanned' || !t.pinnedDates.some((d) => d >= t0))
+    .filter((t) => !q || t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q))
+    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
+  const modes = [
+    ['unplanned', 'Unplanned'],
+    ['open', 'Open'],
+    ['all', 'All'],
+  ]
+    .map(([m, label]) => `<button class="${mode === m ? 'on' : ''}" data-action="cal-side-mode" data-mode="${m}">${label}</button>`)
+    .join('');
+  const items = list
+    .map(
+      (t) => `<li class="side-task s-${t.status} ${sel?.id === t.id ? 'sel' : ''}" draggable="true" data-action="cal-select" data-id="${t.id}" style="--c:${esc(ctxColor(t))}">
+        <div class="side-body">
+          <div class="side-title">${esc(t.title)}</div>
+          <div class="task-meta">${ctxTags(t, ui.ctx)}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</div>
+        </div>
+        <button class="icon-btn" data-action="open" data-id="${t.id}" title="Edit" aria-label="Edit">✎</button>
+      </li>`,
+    )
+    .join('');
+  const empty = mode === 'unplanned' ? 'Everything open is planned. 🎉' : 'No tasks here.';
+  return `<aside class="cal-side" data-drop-unpin>
+    <div class="side-head">
+      <h3>Tasks <span class="count">${list.length}</span></h3>
+      <button class="icon-btn" data-action="cal-side-toggle" title="Hide the task panel" aria-label="Hide the task panel">«</button>
+    </div>
+    ${quickAdd('qa-cal', `New task${ctxHint()}…`, 'tasks')}
+    <div class="seg mini">${modes}</div>
+    <input id="cal-search" class="search" type="search" placeholder="Search" value="${esc(ui.calQ)}" autocomplete="off" />
+    <ul class="side-list">${items || `<li class="empty">${empty}</li>`}</ul>
+    <p class="hint">Drag a task onto a day — or tap a task, then tap days.</p>
+  </aside>`;
 }
 
 // ── Mutations ────────────────────────────────────────────────
@@ -462,6 +522,12 @@ function unpinDay(id, d) {
 function moveDay(id, from, to, copy) {
   const t = taskById(id);
   if (!t || from === to) return;
+  if (!from) {
+    // dragged from the task panel: add a pin
+    if (t.pinnedDates.includes(to)) return toast(`Already pinned to ${fmtShort(to)}`);
+    store.updateTask(id, withPins(t, [...t.pinnedDates, to]));
+    return toast(`Pinned to ${fmtShort(to)}`, { label: 'Undo', fn: () => store.updateTask(id, { pinnedDates: t.pinnedDates, status: t.status }) });
+  }
   let dates = t.pinnedDates.filter((x) => copy || x !== from);
   dates.push(to);
   store.updateTask(id, withPins(t, dates));
@@ -904,6 +970,11 @@ function bindChrome() {
         break;
       }
       case 'goto-day':
+        if (ui.view === 'calendar' && ui.calSel) {
+          const t = taskById(ui.calSel);
+          if (t) store.updateTask(t.id, withPins(t, t.pinnedDates.includes(date) ? t.pinnedDates.filter((x) => x !== date) : [...t.pinnedDates, date]));
+          break;
+        }
         ui.day = date;
         if (ui.view !== 'day') setView('day');
         else render();
@@ -933,6 +1004,25 @@ function bindChrome() {
       case 'pick-existing':
         openPicker();
         break;
+      case 'cal-select':
+        ui.calSel = ui.calSel === id ? null : id;
+        render();
+        if (ui.calSel && matchMedia('(max-width: 720px)').matches) $('.cal')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        break;
+      case 'cal-select-done':
+        ui.calSel = null;
+        render();
+        break;
+      case 'cal-side-toggle':
+        ui.calSide = !ui.calSide;
+        ls.set('tk.calSide', ui.calSide);
+        render();
+        break;
+      case 'cal-side-mode':
+        ui.calSideMode = b.dataset.mode;
+        ls.set('tk.calSideMode', ui.calSideMode);
+        render();
+        break;
     }
   });
 
@@ -958,39 +1048,56 @@ function bindChrome() {
     if (t.id === 'search') {
       ui.search = t.value;
       render();
+    } else if (t.id === 'cal-search') {
+      ui.calQ = t.value;
+      render();
     } else if (t.dataset.keep !== undefined) ui.drafts[t.id] = t.value;
   });
 
-  // Calendar drag & drop (desktop)
+  // Calendar drag & drop: panel → day (pin), day → day (move / Alt-Ctrl copy), day → panel (unpin)
+  const dropTarget = (e) => {
+    const el = e.target.closest?.('[data-drop], [data-drop-unpin]');
+    if (!el || !dragInfo) return null;
+    if (el.hasAttribute('data-drop-unpin') && !dragInfo.from) return null; // panel → panel: nothing to do
+    return el;
+  };
+  const clearDrop = (except) => $$('.drop').forEach((c) => c !== except && c.classList.remove('drop'));
   view.addEventListener('dragstart', (e) => {
-    const chip = e.target.closest('.cal-chip');
-    if (!chip) return;
-    e.dataTransfer.setData('text/plain', JSON.stringify({ id: chip.dataset.id, from: chip.dataset.from }));
+    const el = e.target.closest?.('.cal-chip, .side-task');
+    if (!el) return;
+    dragInfo = { id: el.dataset.id, from: el.dataset.from || null };
+    e.dataTransfer.setData('text/plain', el.dataset.id);
     e.dataTransfer.effectAllowed = 'copyMove';
-    chip.classList.add('dragging');
+    el.classList.add('dragging');
+    document.body.classList.add('is-dragging');
   });
-  view.addEventListener('dragend', (e) => e.target.closest?.('.cal-chip')?.classList.remove('dragging'));
+  view.addEventListener('dragend', (e) => {
+    e.target.closest?.('.cal-chip, .side-task')?.classList.remove('dragging');
+    document.body.classList.remove('is-dragging');
+    clearDrop();
+    dragInfo = null;
+  });
   view.addEventListener('dragover', (e) => {
-    const cell = e.target.closest('[data-drop]');
-    if (!cell) return;
+    const el = dropTarget(e);
+    if (!el) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = e.altKey || e.ctrlKey || e.metaKey ? 'copy' : 'move';
-    $$('.cal-cell.drop').forEach((c) => c !== cell && c.classList.remove('drop'));
-    cell.classList.add('drop');
+    const copy = !dragInfo.from || e.altKey || e.ctrlKey || e.metaKey;
+    e.dataTransfer.dropEffect = el.hasAttribute('data-drop-unpin') ? 'move' : copy ? 'copy' : 'move';
+    clearDrop(el);
+    el.classList.add('drop');
   });
   view.addEventListener('dragleave', (e) => {
-    const cell = e.target.closest('[data-drop]');
-    if (cell && !cell.contains(e.relatedTarget)) cell.classList.remove('drop');
+    const el = e.target.closest?.('[data-drop], [data-drop-unpin]');
+    if (el && !el.contains(e.relatedTarget)) el.classList.remove('drop');
   });
   view.addEventListener('drop', (e) => {
-    const cell = e.target.closest('[data-drop]');
-    if (!cell) return;
+    const el = dropTarget(e);
+    if (!el) return;
     e.preventDefault();
-    cell.classList.remove('drop');
-    try {
-      const { id, from } = JSON.parse(e.dataTransfer.getData('text/plain'));
-      moveDay(id, from, cell.dataset.drop, e.altKey || e.ctrlKey || e.metaKey);
-    } catch {}
+    const { id, from } = dragInfo;
+    clearDrop();
+    if (el.hasAttribute('data-drop-unpin')) unpinDay(id, from);
+    else moveDay(id, from, el.dataset.drop, e.altKey || e.ctrlKey || e.metaKey);
   });
 
   // Dialogs
@@ -1052,7 +1159,13 @@ function bindChrome() {
     if (!store || document.querySelector('dialog[open]')) return;
     const tag = e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === 'Escape') closePopover();
+    if (e.key === 'Escape') {
+      closePopover();
+      if (ui.calSel) {
+        ui.calSel = null;
+        render();
+      }
+    }
     if (e.key === 'n') {
       e.preventDefault();
       $('#fab').click();
