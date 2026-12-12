@@ -46,7 +46,12 @@ export function normalizeContexts(list) {
   if (!Array.isArray(list)) return DEFAULT_CONTEXTS.slice();
   return list
     .filter((c) => c && c.id && c.name)
-    .map((c) => ({ id: String(c.id), name: String(c.name), color: c.color || '#888888' }));
+    .map((c) => ({
+      id: String(c.id),
+      name: String(c.name),
+      color: c.color || '#888888',
+      ...(c.parent ? { parent: String(c.parent) } : {}), // sub-context of another context
+    }));
 }
 
 /** Strip id + unknown keys before persisting. */

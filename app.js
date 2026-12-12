@@ -78,15 +78,45 @@ let data = { tasks: [], contexts: [] };
 let ready = false;
 
 const ctxById = (id) => data.contexts.find((c) => c.id === id);
+// Contexts can have one level of sub-contexts (e.g. Friends › Dana) via `parent`.
+const ctxParent = (c) => (c?.parent ? ctxById(c.parent) || null : null);
+const topCtxs = () => data.contexts.filter((c) => !ctxParent(c));
+const subCtxs = (pid) => data.contexts.filter((c) => c.parent === pid);
+const ctxEffColor = (c) => (ctxParent(c) || c).color;
+const ctxLabel = (c) => (ctxParent(c) ? `${ctxParent(c).name} › ${c.name}` : c.name);
 const taskCtxs = (t) => t.contexts.map(ctxById).filter(Boolean); // known contexts, in order
 const hasCtx = (t) => taskCtxs(t).length > 0;
-const ctxColor = (t, fallback = 'transparent') => taskCtxs(t)[0]?.color || fallback;
-const inCtx = (t) => ui.ctx === 'all' || (ui.ctx === 'none' ? !hasCtx(t) : t.contexts.includes(ui.ctx));
+const ctxColor = (t, fallback = 'transparent') => (taskCtxs(t)[0] ? ctxEffColor(taskCtxs(t)[0]) : fallback);
+/** Does task t belong to context id — directly, or through one of its sub-contexts? */
+const ctxMatches = (t, id) => t.contexts.some((x) => x === id || ctxById(x)?.parent === id);
+const inCtx = (t) => ui.ctx === 'all' || (ui.ctx === 'none' ? !hasCtx(t) : ctxMatches(t, ui.ctx));
 const ctxTags = (t, skip) =>
   taskCtxs(t)
     .filter((c) => c.id !== skip)
-    .map((c) => `<span class="ctx-tag" style="--c:${esc(c.color)}">${esc(c.name)}</span>`)
+    .map(
+      (c) =>
+        `<span class="ctx-tag" style="--c:${esc(ctxEffColor(c))}" title="${esc(ctxLabel(c))}">${
+          ctxParent(c) && ctxParent(c).id !== skip ? `${esc(ctxParent(c).name)} › ` : ''
+        }${esc(c.name)}</span>`,
+    )
     .join('');
+const openCount = (id) => data.tasks.filter((t) => t.status !== 'done' && ctxMatches(t, id)).length;
+/** Find or create a sub-context by name under parent pid; returns its id. */
+function ensureSub(pid, name) {
+  name = name.trim();
+  const parent = ctxById(pid);
+  if (!name || !parent) return null;
+  const existing = subCtxs(pid).find((c) => c.name.toLowerCase() === name.toLowerCase());
+  if (existing) return existing.id;
+  const id = newId().slice(0, 10);
+  store.saveContexts([...data.contexts, { id, name, color: parent.color, parent: pid }]);
+  return id;
+}
+function askSub(pid) {
+  const p = ctxById(pid);
+  const name = p && prompt(`New context under ${p.name}:`);
+  return name ? ensureSub(pid, name) : null;
+}
 const taskById = (id) => data.tasks.find((t) => t.id === id);
 const STATUS_ORDER = { wip: 0, todo: 1, scheduled: 2, done: 3 };
 const nextPin = (t) => t.pinnedDates.find((d) => d >= today()) || null;
@@ -174,24 +204,40 @@ function render() {
 }
 
 function renderCtxBar() {
-  const counts = {};
-  let none = 0;
-  for (const t of data.tasks) {
-    if (t.status === 'done') continue;
-    const cs = taskCtxs(t);
-    if (cs.length) cs.forEach((c) => (counts[c.id] = (counts[c.id] || 0) + 1));
-    else none++;
-  }
   if (ui.ctx !== 'all' && ui.ctx !== 'none' && !ctxById(ui.ctx)) ui.ctx = 'all';
-  const chip = (id, label, color, n) =>
-    `<button class="ctx-chip ${ui.ctx === id ? 'on' : ''}" data-action="ctx" data-ctx="${esc(id)}" ${
-      color ? `style="--c:${esc(color)}"` : ''
-    }>${color ? '<span class="dot"></span>' : ''}${esc(label)}${n ? `<span class="n">${n}</span>` : ''}</button>`;
-  $('#ctxbar').innerHTML =
-    chip('all', 'All', null, 0) +
-    data.contexts.map((c) => chip(c.id, c.name, c.color, counts[c.id])).join('') +
-    (none || ui.ctx === 'none' ? chip('none', 'No context', '#9a9a9a', none) : '') +
-    `<button class="ctx-chip ghost" data-action="manage-contexts" title="Edit contexts">Edit</button>`;
+  const none = data.tasks.filter((t) => t.status !== 'done' && !hasCtx(t)).length;
+  const cur = ctxById(ui.ctx);
+  const activeTop = cur ? ctxParent(cur) || cur : null;
+  const chip = (id, label, color, n, on, extra = '') =>
+    `<button class="ctx-chip ${on ? 'on' : ''} ${extra}" data-action="ctx" data-ctx="${esc(id)}" ${color ? `style="--c:${esc(color)}"` : ''}>${
+      color ? '<span class="dot"></span>' : ''
+    }${esc(label)}${n ? `<span class="n">${n}</span>` : ''}</button>`;
+
+  let html =
+    '<div class="ctx-row">' +
+    chip('all', 'All', null, 0, ui.ctx === 'all') +
+    topCtxs()
+      .map((c) => chip(c.id, c.name, c.color, openCount(c.id), activeTop?.id === c.id, subCtxs(c.id).length ? 'has-subs' : ''))
+      .join('') +
+    (none || ui.ctx === 'none' ? chip('none', 'No context', '#9a9a9a', none, ui.ctx === 'none') : '') +
+    `<button class="ctx-chip ghost" data-action="manage-contexts" title="Edit contexts">Edit</button></div>`;
+
+  // Sub-context row: only for the selected context, and only sub-contexts that have open tasks
+  if (activeTop && subCtxs(activeTop.id).length) {
+    const subs = subCtxs(activeTop.id);
+    const shown = subs.filter((s) => s.id === ui.ctx || openCount(s.id) > 0);
+    const hidden = subs.length - shown.length;
+    html +=
+      `<div class="ctx-row sub" style="--c:${esc(activeTop.color)}"><span class="sub-arrow">↳</span>` +
+      chip(activeTop.id, `All ${activeTop.name}`, null, 0, ui.ctx === activeTop.id) +
+      shown.map((s) => chip(s.id, s.name, null, openCount(s.id), ui.ctx === s.id)).join('') +
+      `<button class="ctx-chip ghost" data-action="sub-more" data-parent="${esc(activeTop.id)}" title="Show or add ${esc(activeTop.name)}">＋${
+        hidden ? ` ${hidden} more` : ''
+      }</button></div>`;
+  }
+  const bar = $('#ctxbar');
+  bar.innerHTML = html;
+  document.documentElement.style.setProperty('--ctx-h', `${bar.offsetHeight}px`);
 }
 
 function renderAccount() {
@@ -266,7 +312,7 @@ function quickAdd(id, placeholder, mode) {
 
 function ctxHint() {
   const c = ctxById(ui.ctx);
-  return c ? ` in ${c.name}` : '';
+  return c ? ` in ${ctxLabel(c)}` : '';
 }
 
 // ── Tasks view ───────────────────────────────────────────────
@@ -544,9 +590,25 @@ function parseQuick(text) {
   const contexts = [];
   const title = text
     .replace(/(^|\s)@(\S+)/g, (m, sp, name) => {
-      const c = data.contexts.find((x) => x.name.toLowerCase().replace(/\s+/g, '') === name.toLowerCase() || x.id === name.toLowerCase());
-      if (c) {
-        if (!contexts.includes(c.id)) contexts.push(c.id);
+      const norm = (s) => s.toLowerCase().replace(/[\s_]+/g, '');
+      const find = (n, list) => list.find((x) => norm(x.name) === norm(n) || x.id === n.toLowerCase());
+      let id = null;
+      const [pName, sName] = name.split('/');
+      if (sName !== undefined) {
+        const p = find(pName, topCtxs());
+        if (p) {
+          // "@friends/dana" → "Dana" (typed capitals are kept)
+          const nice = sName.replace(/_/g, ' ').replace(/^\p{Ll}/u, (ch) => ch.toUpperCase());
+          id = sName ? ensureSub(p.id, nice) : p.id;
+        }
+      } else {
+        id = find(name, topCtxs())?.id || find(name, data.contexts)?.id || null;
+      }
+      if (id) {
+        const c = ctxById(id);
+        // a sub-context replaces its parent
+        for (let i = contexts.length - 1; i >= 0; i--) if (contexts[i] === c?.parent) contexts.splice(i, 1);
+        if (!contexts.includes(id) && !(c && !c.parent && contexts.some((x) => ctxById(x)?.parent === id))) contexts.push(id);
         return sp;
       }
       return m;
@@ -555,6 +617,9 @@ function parseQuick(text) {
     .trim();
   return { title, contexts };
 }
+
+/** The title without any @context tokens (no side effects) — used to skip empty quick-adds. */
+parseQuick.dry = (text) => text.replace(/(^|\s)@\S+/g, ' ').trim();
 
 // ── Popover (status menu, account menu) ─────────────────────
 let pop = null;
@@ -637,15 +702,23 @@ function renderEditorDynamic() {
     (s) => `<button type="button" class="s-${s} ${d.status === s ? 'on' : ''}" data-ed="status" data-status="${s}">${STATUS_LABELS[s]}</button>`,
   ).join('');
 
-  $('#ed-ctx', dlg).innerHTML =
-    data.contexts
-      .map(
-        (c) =>
-          `<button type="button" class="ctx-chip ${d.contexts.includes(c.id) ? 'on' : ''}" style="--c:${esc(c.color)}" data-ed="toggle-ctx" data-ctx="${esc(
-            c.id,
-          )}" aria-pressed="${d.contexts.includes(c.id)}"><span class="dot"></span>${esc(c.name)}</button>`,
-      )
-      .join('') || '<span class="muted">No contexts yet — add some with “Edit” in the top bar.</span>';
+  const tops = topCtxs();
+  const onTop = (c) => d.contexts.includes(c.id) || d.contexts.some((x) => ctxById(x)?.parent === c.id);
+  const ctxChip = (c, on) =>
+    `<button type="button" class="ctx-chip ${on ? 'on' : ''}" style="--c:${esc(ctxEffColor(c))}" data-ed="toggle-ctx" data-ctx="${esc(c.id)}" aria-pressed="${on}">${
+      c.parent ? '' : '<span class="dot"></span>'
+    }${esc(c.name)}</button>`;
+  $('#ed-ctx', dlg).innerHTML = tops.length
+    ? `<div class="ctx-pick">${tops.map((c) => ctxChip(c, onTop(c))).join('')}</div>` +
+      tops
+        .filter((p) => onTop(p) && subCtxs(p.id).length) // sub-row only where sub-contexts exist
+        .map(
+          (p) => `<div class="ctx-pick sub" style="--c:${esc(p.color)}"><span class="sub-label">${esc(p.name)} ›</span>${subCtxs(p.id)
+            .map((s) => ctxChip(s, d.contexts.includes(s.id)))
+            .join('')}<button type="button" class="ctx-chip ghost" data-ed="new-sub" data-ctx="${esc(p.id)}">＋ New</button></div>`,
+        )
+        .join('')
+    : '<span class="muted">No contexts yet — add some with “Edit” in the top bar.</span>';
 
   // mini multi-select calendar
   const ym = ed.month;
@@ -699,8 +772,27 @@ function onEditorClick(e) {
       renderEditorDynamic();
       break;
     case 'toggle-ctx': {
-      const id = b.dataset.ctx;
-      d.contexts = d.contexts.includes(id) ? d.contexts.filter((x) => x !== id) : [...d.contexts, id];
+      const c = ctxById(b.dataset.ctx);
+      if (!c) break;
+      const p = ctxParent(c);
+      if (!p) {
+        // top-level: on (itself or via a sub-context) → remove it and its subs; off → add it
+        const on = d.contexts.includes(c.id) || d.contexts.some((x) => ctxById(x)?.parent === c.id);
+        d.contexts = on ? d.contexts.filter((x) => x !== c.id && ctxById(x)?.parent !== c.id) : [...d.contexts, c.id];
+      } else if (d.contexts.includes(c.id)) {
+        // removing the last sub-context keeps the task in the parent
+        d.contexts = d.contexts.filter((x) => x !== c.id);
+        if (!d.contexts.some((x) => ctxById(x)?.parent === p.id)) d.contexts.push(p.id);
+      } else {
+        d.contexts = [...d.contexts.filter((x) => x !== p.id), c.id];
+      }
+      renderEditorDynamic();
+      break;
+    }
+    case 'new-sub': {
+      const pid = b.dataset.ctx;
+      const id = askSub(pid);
+      if (id && !d.contexts.includes(id)) d.contexts = [...d.contexts.filter((x) => x !== pid), id];
       renderEditorDynamic();
       break;
     }
@@ -766,25 +858,39 @@ function openContexts() {
   renderContexts();
   $('#contexts').showModal();
 }
+const openUsage = (id) => data.tasks.filter((t) => t.status !== 'done' && t.contexts.includes(id)).length;
+const draftEmptySubs = () => ctxDraft.filter((c) => c.parent && ctxDraft.some((p) => p.id === c.parent) && !openUsage(c.id));
 function renderContexts() {
-  const usage = (id) => data.tasks.filter((t) => t.contexts.includes(id)).length;
+  const tops = ctxDraft.map((c, i) => [c, i]).filter(([c]) => !c.parent || !ctxDraft.some((p) => p.id === c.parent));
+  const row = (c, i, child) => `<li class="${child ? 'child' : ''}" ${child ? `style="--c:${esc(ctxDraft.find((p) => p.id === c.parent)?.color || '#888')}"` : ''}>
+          ${child ? '<span class="sub-dot"></span>' : `<input type="color" value="${esc(c.color)}" data-cx-color="${i}" aria-label="Colour" />`}
+          <input value="${esc(c.name)}" data-cx-name="${i}" placeholder="${child ? 'Sub-context name' : 'Name'}" />
+          <span class="muted small" title="Open tasks">${openUsage(c.id) || ''}</span>
+          <button type="button" class="icon-btn" data-cx="del" data-i="${i}" aria-label="Delete">✕</button>
+        </li>`;
+  const empties = draftEmptySubs().length;
   $('#contexts').innerHTML = `
     <form method="dialog" class="sheet-body" id="ctx-form">
       <div class="sheet-head"><h2>Contexts</h2><button type="button" class="icon-btn" data-cx="close" aria-label="Close">✕</button></div>
-      <p class="muted">Where or in what mode you'd look at a task — e.g. Home, Work, Phone, Errands.</p>
+      <p class="muted">Where or in what mode you'd look at a task — e.g. Home, Work, Errands. Add sub-contexts for things like individual friends under Friends; ones with no open tasks stay out of the top bar.</p>
       <ul class="ctx-edit">
-        ${ctxDraft
+        ${tops
           .map(
-            (c, i) => `<li>
-          <input type="color" value="${esc(c.color)}" data-cx-color="${i}" aria-label="Colour" />
-          <input value="${esc(c.name)}" data-cx-name="${i}" placeholder="Name" />
-          <span class="muted small">${usage(c.id) || ''}</span>
-          <button type="button" class="icon-btn" data-cx="del" data-i="${i}" aria-label="Delete">✕</button>
-        </li>`,
+            ([c, i]) =>
+              row(c, i, false) +
+              ctxDraft
+                .map((s, j) => [s, j])
+                .filter(([s]) => s.parent === c.id)
+                .map(([s, j]) => row(s, j, true))
+                .join('') +
+              `<li class="child add"><button type="button" class="link small" data-cx="add-sub" data-pid="${esc(c.id)}">+ Add under ${esc(c.name || 'this')}</button></li>`,
           )
           .join('')}
       </ul>
-      <button type="button" class="btn" data-cx="add">+ Add context</button>
+      <div class="ctx-actions">
+        <button type="button" class="btn" data-cx="add">+ Add context</button>
+        ${empties ? `<button type="button" class="btn" data-cx="prune">Remove ${empties} sub-context${empties > 1 ? 's' : ''} with no open tasks</button>` : ''}
+      </div>
       <div class="sheet-foot"><span class="spacer"></span>
         <button type="button" class="btn" data-cx="close">Cancel</button>
         <button type="submit" class="btn primary">Save</button>
@@ -800,11 +906,25 @@ function onContextsClick(e) {
     renderContexts();
     $$('[data-cx-name]').at(-1)?.focus();
   }
+  if (b.dataset.cx === 'add-sub') {
+    const p = ctxDraft.find((c) => c.id === b.dataset.pid);
+    ctxDraft.push({ id: newId().slice(0, 10), name: '', color: p?.color || '#888888', parent: b.dataset.pid });
+    renderContexts();
+    $(`[data-cx-name="${ctxDraft.length - 1}"]`)?.focus();
+  }
+  if (b.dataset.cx === 'prune') {
+    const drop = new Set(draftEmptySubs().map((c) => c.id));
+    ctxDraft = ctxDraft.filter((c) => !drop.has(c.id));
+    renderContexts();
+  }
   if (b.dataset.cx === 'del') {
     const i = Number(b.dataset.i);
-    const n = data.tasks.filter((t) => t.contexts.includes(ctxDraft[i].id)).length;
-    if (n && !confirm(`${n} task(s) use "${ctxDraft[i].name}". They'll lose this context (and move to "No context" if it was their only one). Delete it?`)) return;
-    ctxDraft.splice(i, 1);
+    const c = ctxDraft[i];
+    const ids = new Set([c.id, ...ctxDraft.filter((s) => s.parent === c.id).map((s) => s.id)]);
+    const n = data.tasks.filter((t) => t.status !== 'done' && t.contexts.some((x) => ids.has(x))).length;
+    const subs = ids.size - 1;
+    if ((n || subs) && !confirm(`Delete "${c.name}"${subs ? ` and its ${subs} sub-context${subs > 1 ? 's' : ''}` : ''}?${n ? ` ${n} open task(s) will lose it.` : ''}`)) return;
+    ctxDraft = ctxDraft.filter((x) => !ids.has(x.id));
     renderContexts();
   }
 }
@@ -934,6 +1054,25 @@ function bindChrome() {
       render();
     }
     if (b.dataset.action === 'manage-contexts') openContexts();
+    if (b.dataset.action === 'sub-more') {
+      e.stopPropagation();
+      const pid = b.dataset.parent;
+      const hidden = subCtxs(pid).filter((s) => s.id !== ui.ctx && openCount(s.id) === 0);
+      openPopover(
+        b,
+        (hidden.length ? `<div class="pop-info">No open tasks</div>` : '') +
+          hidden.map((s) => `<button data-sub="${esc(s.id)}">${esc(s.name)}</button>`).join('') +
+          `<button data-new="1">＋ New ${esc(ctxById(pid)?.name || '')} context…</button>`,
+        (x) => {
+          const id = x.dataset.sub || (x.dataset.new && askSub(pid));
+          if (id) {
+            ui.ctx = id;
+            ls.set('tk.ctx', ui.ctx);
+            render();
+          }
+        },
+      );
+    }
   });
 
   // Main view: delegated actions
@@ -1031,7 +1170,11 @@ function bindChrome() {
     if (!form) return;
     e.preventDefault();
     const input = form.querySelector('input');
-    const { title, contexts } = parseQuick(input.value);
+    const raw = input.value;
+    if (!parseQuick.dry(raw)) return;
+    ui.drafts[input.id] = '';
+    input.value = '';
+    const { title, contexts } = parseQuick(raw);
     if (!title) return;
     const current = ui.ctx !== 'all' && ui.ctx !== 'none' ? [ui.ctx] : [];
     const ctxs = contexts.length ? contexts : current;
@@ -1127,7 +1270,9 @@ function bindChrome() {
   });
   cx.addEventListener('submit', (e) => {
     e.preventDefault();
-    store.saveContexts(ctxDraft.filter((c) => c.name.trim()).map((c) => ({ ...c, name: c.name.trim() })));
+    const kept = ctxDraft.filter((c) => c.name.trim());
+    const ids = new Set(kept.map((c) => c.id));
+    store.saveContexts(kept.filter((c) => !c.parent || ids.has(c.parent)).map((c) => ({ ...c, name: c.name.trim() })));
     cx.close();
   });
 

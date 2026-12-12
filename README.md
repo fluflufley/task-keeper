@@ -9,6 +9,7 @@ A small personal task app: tasks with a **context** and a **status**, which you 
 - **Calendar view**: month grid with a **task panel** beside it (Unplanned / Open / All, search, quick add). Drag a task from the panel onto a day to pin it, between days to move it (hold **Alt/Ctrl** to pin it there *as well*), or back onto the panel to unpin it. Or tap a task in the panel and then tap days to pin it to several at once — this also works on phones, where the panel sits under the calendar. Click a day to open it in the Day view. The `«` button hides the panel.
 - **Pin to several days**: in the task editor, tap as many days as you like on the mini calendar.
 - **Contexts** (Home, Work, Computer, Errands… editable, with colours): a task can have **several contexts** (or none). The chip bar at the top filters *every* view to one context, showing every task that has it. New tasks take the selected context. In quick-add you can type `@phone @errands call the bank` to set them inline.
+- **Sub-contexts** (e.g. *Friends › Dana*): selecting **Friends** shows tasks for all friends; a second row then lets you narrow to one friend. Sub-contexts with no open tasks are hidden from that row (use **＋** to show them or create a new one), so you can keep many without clutter. Create them on the fly with `@friends/dana` in quick-add, **＋ New** in the editor, or **Edit** → *Add under…*, which also has a one-click *Remove sub-contexts with no open tasks*.
 - **Statuses**: `To do`, `WIP`, `Scheduled`, `Done`. Pinning a *To do* task to a day makes it *Scheduled*; removing its last pin makes it *To do* again (you can always override).
 - Undo for delete / done / unpin, offline support, dark mode, installable on your phone's home screen, JSON export/import (account menu, top right).
 - Keyboard (desktop): `N` new task · `1` `2` `3` switch views · `T` today · `←` `→` previous/next day or month · `Ctrl/⌘+Enter` save in editor.
@@ -84,7 +85,7 @@ users/{uid}/tasks/{taskId}
   completedAt: number | null
 
 users/{uid}/meta/settings
-  contexts: [{ id, name, color }]
+  contexts: [{ id, name, color, parent? }]   // parent = id of the context it sits under
 ```
 
 ## Files
