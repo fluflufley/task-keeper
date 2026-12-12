@@ -9,12 +9,12 @@
 //  firestore.rules + Google sign-in.
 // ─────────────────────────────────────────────────────────────
 export const firebaseConfig = {
-  apiKey: "",
-  authDomain: "",
-  projectId: "",
-  storageBucket: "",
-  messagingSenderId: "",
-  appId: "",
+  apiKey: "AIzaSyAZy-gopCChNgx5Bzrh96gaN_ARaMMgywc",
+  authDomain: "task-keeper-39aa4.firebaseapp.com",
+  projectId: "task-keeper-39aa4",
+  storageBucket: "task-keeper-39aa4.firebasestorage.app",
+  messagingSenderId: "724406047010",
+  appId: "1:724406047010:web:c8dec46018c8c26f97557b",
 };
 
 // App preferences
