@@ -1,0 +1,1079 @@
+import { firebaseConfig, WEEK_STARTS_ON } from './firebase-config.js';
+import { createLocalStore, normalizeTask, normalizeContexts, newId, STATUSES, STATUS_LABELS } from './store.js';
+
+// ── Helpers ──────────────────────────────────────────────────
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+const pad = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseYmd = (s) => {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
+};
+const addDays = (s, n) => {
+  const d = parseYmd(s);
+  d.setDate(d.getDate() + n);
+  return ymd(d);
+};
+const addMonths = (ym, n) => {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+};
+const today = () => ymd(new Date());
+const startOfWeek = (s) => addDays(s, -((parseYmd(s).getDay() - WEEK_STARTS_ON + 7) % 7));
+const fmt = (s, o) => new Intl.DateTimeFormat('en-GB', o).format(parseYmd(s));
+const fmtShort = (s) => fmt(s, { weekday: 'short', day: 'numeric', month: 'short' });
+const fmtLong = (s) => fmt(s, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const fmtMonth = (ym) => fmt(`${ym}-01`, { month: 'long', year: 'numeric' });
+function relLabel(s) {
+  const t = today();
+  if (s === t) return 'Today';
+  if (s === addDays(t, 1)) return 'Tomorrow';
+  if (s === addDays(t, -1)) return 'Yesterday';
+  return null;
+}
+const weekdayNames = () =>
+  Array.from({ length: 7 }, (_, i) => fmt(addDays('2026-12-13' /* a Sunday */, WEEK_STARTS_ON + i), { weekday: 'short' }));
+
+const ls = {
+  get(k, d) {
+    try {
+      const v = localStorage.getItem(k);
+      return v == null ? d : JSON.parse(v);
+    } catch {
+      return d;
+    }
+  },
+  set(k, v) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+    } catch {}
+  },
+};
+
+// ── State ────────────────────────────────────────────────────
+const ui = {
+  view: ls.get('tk.view', 'day'),
+  ctx: ls.get('tk.ctx', 'all'),
+  day: today(),
+  month: today().slice(0, 7),
+  statuses: ls.get('tk.statuses', ['wip', 'todo', 'scheduled']),
+  search: '',
+  drafts: {},
+};
+let lastToday = today();
+let store = null;
+let auth = null;
+let user = null;
+let data = { tasks: [], contexts: [] };
+let ready = false;
+
+const ctxById = (id) => data.contexts.find((c) => c.id === id);
+const hasCtx = (t) => !!ctxById(t.context);
+const inCtx = (t) => ui.ctx === 'all' || (ui.ctx === 'none' ? !hasCtx(t) : t.context === ui.ctx);
+const taskById = (id) => data.tasks.find((t) => t.id === id);
+const STATUS_ORDER = { wip: 0, todo: 1, scheduled: 2, done: 3 };
+const nextPin = (t) => t.pinnedDates.find((d) => d >= today()) || null;
+
+// ── Boot ─────────────────────────────────────────────────────
+
+async function boot() {
+  bindChrome();
+  if (!firebaseConfig.apiKey) {
+    startStore(createLocalStore());
+    renderAccount();
+    return;
+  }
+  try {
+    const { initFirebase } = await import('./firebase.js');
+    auth = await initFirebase(firebaseConfig);
+  } catch (e) {
+    $('#view').innerHTML = `<div class="empty big">Couldn't load Firebase.<br><small>${esc(e.message)}</small></div>`;
+    return;
+  }
+  auth.onUser((u) => {
+    user = u;
+    store?.close();
+    store = null;
+    ready = false;
+    if (u) startStore(auth.createStore(u.uid));
+    else showSignIn();
+    renderAccount();
+  });
+}
+
+function startStore(s) {
+  store = s;
+  store.onError = (e) => {
+    console.error(e);
+    toast(e.code === 'permission-denied' ? 'Permission denied — check firestore.rules' : `Sync error: ${e.message}`);
+  };
+  document.body.classList.remove('signed-out');
+  $('#view').innerHTML = '<div class="loading">Loading…</div>';
+  store.subscribe((snap) => {
+    data = snap;
+    ready = true;
+    render();
+    if (ed) renderEditorDynamic();
+  });
+}
+
+function showSignIn() {
+  document.body.classList.add('signed-out');
+  $('#ctxbar').innerHTML = '';
+  $('#view').innerHTML = `
+    <div class="signin">
+      <img src="icons/icon.svg" alt="" width="64" height="64" />
+      <h1>Task Keeper</h1>
+      <p>Sign in to sync your tasks across your phone and computer.</p>
+      <button class="btn primary" data-action="sign-in">Sign in with Google</button>
+    </div>`;
+}
+
+// ── Rendering ────────────────────────────────────────────────
+function render() {
+  if (!ready) return;
+  $$('.tabs [data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === ui.view));
+  document.body.dataset.view = ui.view;
+  renderCtxBar();
+
+  const active = document.activeElement;
+  const keep =
+    active && active.id && $('#view').contains(active)
+      ? { id: active.id, s: active.selectionStart, e: active.selectionEnd }
+      : null;
+
+  const html = ui.view === 'tasks' ? viewTasks() : ui.view === 'calendar' ? viewCalendar() : viewDay();
+  $('#view').innerHTML = html;
+
+  if (keep) {
+    const el = document.getElementById(keep.id);
+    if (el) {
+      el.focus();
+      try {
+        el.setSelectionRange(keep.s, keep.e);
+      } catch {}
+    }
+  }
+}
+
+function renderCtxBar() {
+  const counts = {};
+  let none = 0;
+  for (const t of data.tasks) {
+    if (t.status === 'done') continue;
+    if (hasCtx(t)) counts[t.context] = (counts[t.context] || 0) + 1;
+    else none++;
+  }
+  if (ui.ctx !== 'all' && ui.ctx !== 'none' && !ctxById(ui.ctx)) ui.ctx = 'all';
+  const chip = (id, label, color, n) =>
+    `<button class="ctx-chip ${ui.ctx === id ? 'on' : ''}" data-action="ctx" data-ctx="${esc(id)}" ${
+      color ? `style="--c:${esc(color)}"` : ''
+    }>${color ? '<span class="dot"></span>' : ''}${esc(label)}${n ? `<span class="n">${n}</span>` : ''}</button>`;
+  $('#ctxbar').innerHTML =
+    chip('all', 'All', null, 0) +
+    data.contexts.map((c) => chip(c.id, c.name, c.color, counts[c.id])).join('') +
+    (none || ui.ctx === 'none' ? chip('none', 'No context', '#9a9a9a', none) : '') +
+    `<button class="ctx-chip ghost" data-action="manage-contexts" title="Edit contexts">Edit</button>`;
+}
+
+function renderAccount() {
+  const b = $('#account');
+  if (!store && !auth) return;
+  if (!auth) {
+    b.textContent = 'Local';
+    b.className = 'account local';
+    b.title = 'Local mode — data is stored in this browser only';
+  } else if (user) {
+    const initial = (user.displayName || user.email || '?').trim()[0].toUpperCase();
+    b.className = 'account';
+    b.innerHTML = user.photoURL
+      ? `<img src="${esc(user.photoURL)}" alt="" referrerpolicy="no-referrer" />`
+      : `<span>${esc(initial)}</span>`;
+    b.title = user.email || '';
+  } else {
+    b.innerHTML = '';
+    b.className = 'account hidden';
+  }
+}
+
+function dateChips(t) {
+  if (!t.pinnedDates.length) return '';
+  const t0 = today();
+  const upcoming = t.pinnedDates.filter((d) => d >= t0);
+  const past = t.pinnedDates.filter((d) => d < t0).reverse();
+  const shown = [...upcoming, ...past].slice(0, 3);
+  const more = t.pinnedDates.length - shown.length;
+  return (
+    shown
+      .map(
+        (d) =>
+          `<span class="date-chip ${d < t0 ? 'past' : ''} ${d === t0 ? 'today' : ''}">${esc(relLabel(d) || fmtShort(d))}</span>`,
+      )
+      .join('') + (more > 0 ? `<span class="date-chip more">+${more}</span>` : '')
+  );
+}
+
+function taskRow(t, opts = {}) {
+  const c = ctxById(t.context);
+  return `<li class="task s-${t.status}" style="--c:${esc(c?.color || 'transparent')}">
+    <button class="check" data-action="toggle-done" data-id="${t.id}" aria-label="${
+      t.status === 'done' ? 'Mark not done' : 'Mark done'
+    }"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>
+    <div class="task-main" data-action="open" data-id="${t.id}">
+      <div class="task-title">${esc(t.title)}</div>
+      <div class="task-meta">
+        ${ui.ctx === 'all' && c ? `<span class="ctx-tag">${esc(c.name)}</span>` : ''}
+        ${opts.dates === false ? '' : dateChips(t)}
+        ${t.notes ? '<span class="note-ind" title="Has notes">≡</span>' : ''}
+      </div>
+    </div>
+    ${opts.action || ''}
+    <button class="status-pill s-${t.status}" data-action="status-menu" data-id="${t.id}">${STATUS_LABELS[t.status]}</button>
+  </li>`;
+}
+
+function section(title, tasks, opts = {}) {
+  if (!tasks.length && !opts.showEmpty) return '';
+  return `<section class="group ${opts.cls || ''}">
+    <h3>${esc(title)} <span class="count">${tasks.length}</span>${opts.extra || ''}</h3>
+    ${tasks.length ? `<ul class="task-list">${tasks.map((t) => taskRow(t, opts.row?.(t) || {})).join('')}</ul>` : `<div class="empty">${opts.emptyText || 'Nothing here.'}</div>`}
+  </section>`;
+}
+
+function quickAdd(id, placeholder, mode) {
+  return `<form class="quick-add" data-form="quick-add" data-mode="${mode}">
+    <input id="${id}" data-keep autocomplete="off" enterkeyhint="done" placeholder="${esc(placeholder)}" value="${esc(ui.drafts[id] || '')}" />
+    <button class="btn primary" type="submit">Add</button>
+  </form>`;
+}
+
+function ctxHint() {
+  const c = ctxById(ui.ctx);
+  return c ? ` in ${c.name}` : '';
+}
+
+// ── Tasks view ───────────────────────────────────────────────
+function viewTasks() {
+  const q = ui.search.trim().toLowerCase();
+  const pool = data.tasks.filter(inCtx).filter((t) => !q || t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q));
+  const by = Object.fromEntries(STATUSES.map((s) => [s, []]));
+  pool.forEach((t) => by[t.status].push(t));
+
+  const sortOpen = (a, b) => {
+    const na = nextPin(a),
+      nb = nextPin(b);
+    if (na !== nb) return !na ? 1 : !nb ? -1 : na < nb ? -1 : 1;
+    return b.createdAt - a.createdAt;
+  };
+  ['wip', 'todo', 'scheduled'].forEach((s) => by[s].sort(sortOpen));
+  by.done.sort((a, b) => (b.completedAt || b.updatedAt) - (a.completedAt || a.updatedAt));
+
+  const filters = ['wip', 'todo', 'scheduled', 'done']
+    .map(
+      (s) =>
+        `<button class="filter s-${s} ${ui.statuses.includes(s) ? 'on' : ''}" data-action="toggle-filter" data-status="${s}">${
+          STATUS_LABELS[s]
+        } <span>${by[s].length}</span></button>`,
+    )
+    .join('');
+
+  const shown = ['wip', 'todo', 'scheduled', 'done'].filter((s) => ui.statuses.includes(s));
+  const body = shown.map((s) => section(STATUS_LABELS[s], s === 'done' ? by.done.slice(0, 200) : by[s])).join('');
+
+  return `<div class="pane">
+    <div class="pane-head">
+      <h2>All tasks${esc(ctxHint())}</h2>
+    </div>
+    ${quickAdd('qa-tasks', `Add a task${ctxHint()}…  (tip: @context)`, 'tasks')}
+    <div class="toolbar">
+      <div class="filters">${filters}</div>
+      <input id="search" class="search" type="search" placeholder="Search" value="${esc(ui.search)}" autocomplete="off" />
+    </div>
+    ${body || `<div class="empty big">${pool.length ? 'No tasks match these filters.' : 'No tasks yet. Add one above.'}</div>`}
+  </div>`;
+}
+
+// ── Day view ─────────────────────────────────────────────────
+function viewDay() {
+  const d = ui.day;
+  const t0 = today();
+  const pool = data.tasks.filter(inCtx);
+
+  const ws = startOfWeek(d);
+  const strip = Array.from({ length: 7 }, (_, i) => {
+    const day = addDays(ws, i);
+    const n = pool.filter((t) => t.status !== 'done' && t.pinnedDates.includes(day)).length;
+    return `<button class="wk-day ${day === d ? 'on' : ''} ${day === t0 ? 'today' : ''}" data-action="goto-day" data-date="${day}">
+      <span class="wd">${esc(fmt(day, { weekday: 'short' }))}</span>
+      <span class="dn">${parseYmd(day).getDate()}</span>
+      <span class="wn">${n ? n : ''}</span>
+    </button>`;
+  }).join('');
+
+  const pinned = pool.filter((t) => t.pinnedDates.includes(d));
+  const open = pinned.filter((t) => t.status !== 'done').sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.createdAt - b.createdAt);
+  const done = pinned.filter((t) => t.status === 'done');
+
+  let carry = [];
+  let wip = [];
+  if (d === t0) {
+    carry = pool.filter((t) => t.status !== 'done' && t.pinnedDates.length && t.pinnedDates.every((x) => x < t0));
+    wip = pool.filter((t) => t.status === 'wip' && !t.pinnedDates.includes(d) && !carry.includes(t));
+  }
+  const unpinBtn = (t) => ({
+    dates: t.pinnedDates.length > 1,
+    action: `<button class="icon-btn" data-action="unpin" data-id="${t.id}" data-date="${d}" title="Unpin from this day" aria-label="Unpin from this day">✕</button>`,
+  });
+  const toTodayBtn = (t) => ({
+    action: `<button class="mini-btn" data-action="pin-day" data-id="${t.id}" data-date="${d}" title="Pin to today">→ Today</button>`,
+  });
+
+  const rel = relLabel(d);
+  return `<div class="pane">
+    <div class="pane-head day-head">
+      <button class="icon-btn" data-action="day-shift" data-n="-1" aria-label="Previous day">‹</button>
+      <div class="day-title">
+        <h2>${esc(rel || fmt(d, { weekday: 'long' }))}</h2>
+        <div class="sub">${esc(rel ? fmtLong(d) : fmt(d, { day: 'numeric', month: 'long', year: 'numeric' }))}</div>
+      </div>
+      <button class="icon-btn" data-action="day-shift" data-n="1" aria-label="Next day">›</button>
+      ${d !== t0 ? '<button class="btn small" data-action="day-today">Today</button>' : ''}
+    </div>
+    <div class="week-strip">
+      <button class="icon-btn" data-action="day-shift" data-n="-7" aria-label="Previous week">«</button>
+      ${strip}
+      <button class="icon-btn" data-action="day-shift" data-n="7" aria-label="Next week">»</button>
+    </div>
+    ${quickAdd('qa-day', `Add to ${rel ? rel.toLowerCase() : fmtShort(d)}${ctxHint()}…`, 'day')}
+    ${section(`Pinned to ${rel ? rel.toLowerCase() : 'this day'}`, open, {
+      showEmpty: true,
+      emptyText: `Nothing pinned here yet. <button class="link" data-action="pick-existing">Pin an existing task</button>`,
+      extra: open.length ? `<button class="link right" data-action="pick-existing">+ Pin existing</button>` : '',
+      row: unpinBtn,
+    })}
+    ${section('Carried over', carry, { cls: 'carry', row: toTodayBtn })}
+    ${section('Also in progress', wip, { row: toTodayBtn })}
+    ${section('Done', done, { cls: 'done-group', row: unpinBtn })}
+  </div>`;
+}
+
+// ── Calendar view ────────────────────────────────────────────
+function viewCalendar() {
+  const ym = ui.month;
+  const first = `${ym}-01`;
+  const start = startOfWeek(first);
+  const [y, m] = ym.split('-').map(Number);
+  const dim = new Date(y, m, 0).getDate();
+  const offset = Math.round((parseYmd(first) - parseYmd(start)) / 864e5);
+  const cells = Math.ceil((offset + dim) / 7) * 7;
+  const t0 = today();
+
+  const byDate = {};
+  for (const t of data.tasks) {
+    if (!inCtx(t)) continue;
+    for (const d of t.pinnedDates) (byDate[d] ||= []).push(t);
+  }
+  Object.values(byDate).forEach((l) => l.sort((a, b) => (a.status === 'done') - (b.status === 'done') || STATUS_ORDER[a.status] - STATUS_ORDER[b.status]));
+
+  const head = weekdayNames().map((n) => `<div class="cal-wd">${esc(n)}</div>`).join('');
+  let grid = '';
+  for (let i = 0; i < cells; i++) {
+    const d = addDays(start, i);
+    const list = byDate[d] || [];
+    const out = d.slice(0, 7) !== ym;
+    const MAX = 4;
+    const chips = list
+      .slice(0, MAX)
+      .map((t) => {
+        const c = ctxById(t.context);
+        return `<div class="cal-chip s-${t.status}" draggable="true" data-action="open" data-id="${t.id}" data-from="${d}" style="--c:${esc(
+          c?.color || '#9a9a9a',
+        )}" title="${esc(t.title)}">${esc(t.title)}</div>`;
+      })
+      .join('');
+    const dots = list
+      .slice(0, 5)
+      .map((t) => `<i class="${t.status === 'done' ? 'd' : ''}" style="--c:${esc(ctxById(t.context)?.color || '#9a9a9a')}"></i>`)
+      .join('');
+    grid += `<div class="cal-cell ${out ? 'out' : ''} ${d === t0 ? 'today' : ''} ${d < t0 ? 'pastday' : ''}" data-action="goto-day" data-date="${d}" data-drop="${d}">
+      <div class="cal-num">${parseYmd(d).getDate()}</div>
+      <div class="cal-items">${chips}${list.length > MAX ? `<div class="cal-more">+${list.length - MAX} more</div>` : ''}</div>
+      <div class="cal-dots">${dots}</div>
+    </div>`;
+  }
+
+  return `<div class="pane wide">
+    <div class="pane-head day-head">
+      <button class="icon-btn" data-action="cal-shift" data-n="-1" aria-label="Previous month">‹</button>
+      <div class="day-title"><h2>${esc(fmtMonth(ym))}</h2><div class="sub">${esc(ctxHint().replace(' in ', '') || 'All contexts')}</div></div>
+      <button class="icon-btn" data-action="cal-shift" data-n="1" aria-label="Next month">›</button>
+      ${ym !== t0.slice(0, 7) ? '<button class="btn small" data-action="cal-today">Today</button>' : ''}
+    </div>
+    <div class="cal">${head}${grid}</div>
+    <p class="hint desktop-only">Click a day to open it. Drag a task to move it to another day — hold <kbd>Alt</kbd> or <kbd>Ctrl</kbd> while dropping to pin it to that day as well.</p>
+  </div>`;
+}
+
+// ── Mutations ────────────────────────────────────────────────
+function statusPatch(t, status) {
+  return { status, completedAt: status === 'done' ? t.completedAt || Date.now() : null };
+}
+function setStatus(id, status) {
+  const t = taskById(id);
+  if (!t || t.status === status) return;
+  store.updateTask(id, statusPatch(t, status));
+}
+function toggleDone(id) {
+  const t = taskById(id);
+  if (!t) return;
+  if (t.status === 'done') setStatus(id, t.pinnedDates.length ? 'scheduled' : 'todo');
+  else {
+    setStatus(id, 'done');
+    toast(`Done: ${t.title}`, { label: 'Undo', fn: () => store.updateTask(id, { status: t.status, completedAt: null }) });
+  }
+}
+/** Pinning a "to do" task schedules it; removing the last pin un-schedules it. */
+function withPins(t, pinnedDates) {
+  const patch = { pinnedDates: [...new Set(pinnedDates)].sort() };
+  if (t.status === 'todo' && patch.pinnedDates.length && !t.pinnedDates.length) patch.status = 'scheduled';
+  if (t.status === 'scheduled' && !patch.pinnedDates.length) patch.status = 'todo';
+  return patch;
+}
+function pinDay(id, d) {
+  const t = taskById(id);
+  if (!t || t.pinnedDates.includes(d)) return;
+  store.updateTask(id, withPins(t, [...t.pinnedDates, d]));
+}
+function unpinDay(id, d) {
+  const t = taskById(id);
+  if (!t) return;
+  store.updateTask(id, withPins(t, t.pinnedDates.filter((x) => x !== d)));
+  toast(`Unpinned from ${relLabel(d)?.toLowerCase() || fmtShort(d)}`, { label: 'Undo', fn: () => store.updateTask(id, { pinnedDates: t.pinnedDates, status: t.status }) });
+}
+function moveDay(id, from, to, copy) {
+  const t = taskById(id);
+  if (!t || from === to) return;
+  let dates = t.pinnedDates.filter((x) => copy || x !== from);
+  dates.push(to);
+  store.updateTask(id, withPins(t, dates));
+  toast(copy ? `Also pinned to ${fmtShort(to)}` : `Moved to ${fmtShort(to)}`, { label: 'Undo', fn: () => store.updateTask(id, { pinnedDates: t.pinnedDates, status: t.status }) });
+}
+function deleteTask(id) {
+  const t = taskById(id);
+  if (!t) return;
+  store.deleteTask(id);
+  toast(`Deleted: ${t.title}`, { label: 'Undo', fn: () => store.addTask(t) });
+}
+function parseQuick(text) {
+  // "@work buy cables" → context work
+  let context = null;
+  const title = text
+    .replace(/(^|\s)@(\S+)/g, (m, sp, name) => {
+      const c = data.contexts.find((x) => x.name.toLowerCase().replace(/\s+/g, '') === name.toLowerCase() || x.id === name.toLowerCase());
+      if (c && !context) {
+        context = c.id;
+        return sp;
+      }
+      return m;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { title, context };
+}
+
+// ── Popover (status menu, account menu) ─────────────────────
+let pop = null;
+function closePopover() {
+  pop?.remove();
+  pop = null;
+}
+function openPopover(anchor, html, onClick) {
+  closePopover();
+  pop = document.createElement('div');
+  pop.className = 'popover';
+  pop.innerHTML = html;
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  const w = pop.offsetWidth,
+    h = pop.offsetHeight;
+  let top = r.bottom + 6;
+  if (top + h > innerHeight - 8) top = Math.max(8, r.top - h - 6);
+  pop.style.top = `${top}px`;
+  pop.style.left = `${Math.min(Math.max(8, r.right - w), innerWidth - w - 8)}px`;
+  pop.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b) {
+      onClick(b);
+      closePopover();
+    }
+  });
+}
+
+// ── Editor ───────────────────────────────────────────────────
+let ed = null; // { id, draft, month }
+
+function openEditor(id, preset = {}) {
+  let draft;
+  if (id) {
+    const t = taskById(id);
+    if (!t) return;
+    draft = structuredClone(t);
+  } else {
+    const ctx = ui.ctx !== 'all' && ui.ctx !== 'none' ? ui.ctx : '';
+    draft = normalizeTask({ title: '', context: ctx, ...preset });
+  }
+  const anchor = draft.pinnedDates.find((d) => d >= today()) || draft.pinnedDates[0] || preset.anchor || today();
+  ed = { id, draft, month: anchor.slice(0, 7) };
+  const dlg = $('#editor');
+  dlg.innerHTML = `
+    <form method="dialog" class="sheet-body" id="ed-form">
+      <div class="sheet-head">
+        <h2>${id ? 'Edit task' : 'New task'}</h2>
+        <button type="button" class="icon-btn" data-ed="close" aria-label="Close">✕</button>
+      </div>
+      <input id="ed-title" class="title-input" placeholder="What needs doing?" value="${esc(draft.title)}" autocomplete="off" required />
+      <textarea id="ed-notes" placeholder="Notes" rows="3">${esc(draft.notes)}</textarea>
+      <label class="field-label">Status</label>
+      <div class="seg" id="ed-status"></div>
+      <label class="field-label" for="ed-ctx">Context</label>
+      <select id="ed-ctx"></select>
+      <label class="field-label">Pinned days</label>
+      <div id="ed-pins"></div>
+      <div class="sheet-foot">
+        ${id ? '<button type="button" class="btn danger" data-ed="delete">Delete</button>' : ''}
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-ed="close">Cancel</button>
+        <button type="submit" class="btn primary" data-ed="save">${id ? 'Save' : 'Add task'}</button>
+      </div>
+    </form>`;
+  renderEditorDynamic();
+  $('#ed-title', dlg).addEventListener('input', (e) => (ed.draft.title = e.target.value));
+  $('#ed-notes', dlg).addEventListener('input', (e) => (ed.draft.notes = e.target.value));
+  $('#ed-ctx', dlg).addEventListener('change', (e) => (ed.draft.context = e.target.value));
+  dlg.showModal();
+  if (!id) $('#ed-title', dlg).focus();
+  else dlg.querySelector('[data-ed="close"]').focus();
+}
+
+function renderEditorDynamic() {
+  if (!ed) return;
+  const dlg = $('#editor');
+  const d = ed.draft;
+  $('#ed-status', dlg).innerHTML = STATUSES.map(
+    (s) => `<button type="button" class="s-${s} ${d.status === s ? 'on' : ''}" data-ed="status" data-status="${s}">${STATUS_LABELS[s]}</button>`,
+  ).join('');
+
+  const sel = $('#ed-ctx', dlg);
+  sel.innerHTML =
+    `<option value="">No context</option>` +
+    data.contexts.map((c) => `<option value="${esc(c.id)}" ${c.id === d.context ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  if (d.context && !ctxById(d.context)) sel.value = '';
+
+  // mini multi-select calendar
+  const ym = ed.month;
+  const first = `${ym}-01`;
+  const start = startOfWeek(first);
+  const t0 = today();
+  let cells = weekdayNames().map((n) => `<span class="mc-wd">${esc(n.slice(0, 2))}</span>`).join('');
+  for (let i = 0; i < 42; i++) {
+    const day = addDays(start, i);
+    cells += `<button type="button" class="mc-day ${day.slice(0, 7) !== ym ? 'out' : ''} ${day === t0 ? 'today' : ''} ${
+      d.pinnedDates.includes(day) ? 'on' : ''
+    }" data-ed="toggle-day" data-date="${day}">${parseYmd(day).getDate()}</button>`;
+  }
+  const chips = d.pinnedDates
+    .map((x) => `<span class="pin-chip ${x < t0 ? 'past' : ''}">${esc(relLabel(x) || fmtShort(x))}<button type="button" data-ed="toggle-day" data-date="${x}" aria-label="Remove">✕</button></span>`)
+    .join('');
+  $('#ed-pins', dlg).innerHTML = `
+    <div class="pin-quick">
+      <button type="button" class="mini-btn" data-ed="add-day" data-date="${t0}">+ Today</button>
+      <button type="button" class="mini-btn" data-ed="add-day" data-date="${addDays(t0, 1)}">+ Tomorrow</button>
+      ${d.pinnedDates.length ? '<button type="button" class="mini-btn" data-ed="clear-days">Clear all</button>' : ''}
+    </div>
+    <div class="pin-chips">${chips || '<span class="muted">Not pinned to any day — tap days below to pin (you can pick several).</span>'}</div>
+    <div class="minical">
+      <div class="mc-head">
+        <button type="button" class="icon-btn" data-ed="month" data-n="-1" aria-label="Previous month">‹</button>
+        <span>${esc(fmtMonth(ym))}</span>
+        <button type="button" class="icon-btn" data-ed="month" data-n="1" aria-label="Next month">›</button>
+      </div>
+      <div class="mc-grid">${cells}</div>
+    </div>`;
+}
+
+function editorPins(dates) {
+  const d = ed.draft;
+  const patch = withPins(d, dates);
+  Object.assign(d, patch);
+  renderEditorDynamic();
+}
+
+function onEditorClick(e) {
+  const b = e.target.closest('[data-ed]');
+  if (!b || !ed) return;
+  const d = ed.draft;
+  switch (b.dataset.ed) {
+    case 'close':
+      closeEditor();
+      break;
+    case 'status':
+      d.status = b.dataset.status;
+      renderEditorDynamic();
+      break;
+    case 'toggle-day': {
+      const x = b.dataset.date;
+      editorPins(d.pinnedDates.includes(x) ? d.pinnedDates.filter((y) => y !== x) : [...d.pinnedDates, x]);
+      break;
+    }
+    case 'add-day':
+      editorPins([...d.pinnedDates, b.dataset.date]);
+      break;
+    case 'clear-days':
+      editorPins([]);
+      break;
+    case 'month':
+      ed.month = addMonths(ed.month, Number(b.dataset.n));
+      renderEditorDynamic();
+      break;
+    case 'delete': {
+      const id = ed.id;
+      closeEditor();
+      deleteTask(id);
+      break;
+    }
+  }
+}
+
+function saveEditor() {
+  const d = ed.draft;
+  d.title = d.title.trim();
+  if (!d.title) {
+    $('#ed-title').focus();
+    return;
+  }
+  if (ed.id) {
+    const t = taskById(ed.id);
+    const patch = {
+      title: d.title,
+      notes: d.notes,
+      context: d.context,
+      pinnedDates: d.pinnedDates,
+      ...statusPatch(t || d, d.status),
+    };
+    store.updateTask(ed.id, patch);
+  } else {
+    store.addTask({ ...d, completedAt: d.status === 'done' ? Date.now() : null });
+    toast('Task added');
+  }
+  closeEditor();
+}
+
+function closeEditor() {
+  ed = null;
+  if ($('#editor').open) $('#editor').close();
+}
+
+// ── Contexts manager ─────────────────────────────────────────
+let ctxDraft = null;
+const PALETTE = ['#4f7cff', '#e5484d', '#8e4ec6', '#30a46c', '#f5a524', '#12a594', '#d6409f', '#6e6e6e'];
+
+function openContexts() {
+  ctxDraft = data.contexts.map((c) => ({ ...c }));
+  renderContexts();
+  $('#contexts').showModal();
+}
+function renderContexts() {
+  const usage = (id) => data.tasks.filter((t) => t.context === id).length;
+  $('#contexts').innerHTML = `
+    <form method="dialog" class="sheet-body" id="ctx-form">
+      <div class="sheet-head"><h2>Contexts</h2><button type="button" class="icon-btn" data-cx="close" aria-label="Close">✕</button></div>
+      <p class="muted">Where or in what mode you'd look at a task — e.g. Home, Work, Phone, Errands.</p>
+      <ul class="ctx-edit">
+        ${ctxDraft
+          .map(
+            (c, i) => `<li>
+          <input type="color" value="${esc(c.color)}" data-cx-color="${i}" aria-label="Colour" />
+          <input value="${esc(c.name)}" data-cx-name="${i}" placeholder="Name" />
+          <span class="muted small">${usage(c.id) || ''}</span>
+          <button type="button" class="icon-btn" data-cx="del" data-i="${i}" aria-label="Delete">✕</button>
+        </li>`,
+          )
+          .join('')}
+      </ul>
+      <button type="button" class="btn" data-cx="add">+ Add context</button>
+      <div class="sheet-foot"><span class="spacer"></span>
+        <button type="button" class="btn" data-cx="close">Cancel</button>
+        <button type="submit" class="btn primary">Save</button>
+      </div>
+    </form>`;
+}
+function onContextsClick(e) {
+  const b = e.target.closest('[data-cx]');
+  if (!b) return;
+  if (b.dataset.cx === 'close') $('#contexts').close();
+  if (b.dataset.cx === 'add') {
+    ctxDraft.push({ id: newId().slice(0, 8), name: '', color: PALETTE[ctxDraft.length % PALETTE.length] });
+    renderContexts();
+    $$('[data-cx-name]').at(-1)?.focus();
+  }
+  if (b.dataset.cx === 'del') {
+    const i = Number(b.dataset.i);
+    const n = data.tasks.filter((t) => t.context === ctxDraft[i].id).length;
+    if (n && !confirm(`${n} task(s) use "${ctxDraft[i].name}". They'll move to "No context". Delete it?`)) return;
+    ctxDraft.splice(i, 1);
+    renderContexts();
+  }
+}
+
+// ── Picker: pin an existing task to the current day ─────────
+function openPicker() {
+  ui.pickQ = '';
+  renderPicker();
+  $('#picker').showModal();
+  $('#pick-q').focus();
+}
+function renderPicker() {
+  const d = ui.day;
+  const q = (ui.pickQ || '').toLowerCase();
+  const list = data.tasks
+    .filter((t) => inCtx(t) && t.status !== 'done' && !t.pinnedDates.includes(d) && (!q || t.title.toLowerCase().includes(q)))
+    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
+  const rows = list
+    .map((t) => {
+      const c = ctxById(t.context);
+      return `<li><button type="button" class="pick-row" data-pick="${t.id}" style="--c:${esc(c?.color || 'transparent')}">
+        <span class="pick-title">${esc(t.title)}</span>
+        <span class="task-meta">${c ? `<span class="ctx-tag">${esc(c.name)}</span>` : ''}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</span>
+      </button></li>`;
+    })
+    .join('');
+  const html = `
+    <div class="sheet-head"><h2>Pin to ${esc(relLabel(d)?.toLowerCase() || fmtShort(d))}</h2><button type="button" class="icon-btn" data-pick-close aria-label="Close">✕</button></div>
+    <input id="pick-q" class="search" type="search" placeholder="Search open tasks${esc(ctxHint())}" value="${esc(ui.pickQ || '')}" autocomplete="off" />
+    <ul class="pick-list">${rows || '<li class="empty">No open tasks to pin.</li>'}</ul>`;
+  const dlg = $('#picker');
+  if (!dlg.firstElementChild) dlg.innerHTML = `<div class="sheet-body"></div>`;
+  const body = dlg.firstElementChild;
+  const focused = document.activeElement?.id === 'pick-q';
+  body.innerHTML = html;
+  if (focused) {
+    const i = $('#pick-q');
+    i.focus();
+    i.setSelectionRange(i.value.length, i.value.length);
+  }
+}
+
+// ── Toast ────────────────────────────────────────────────────
+let toastTimer;
+function toast(msg, action) {
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(msg)}</span>${action ? `<button>${esc(action.label)}</button>` : ''}`;
+  if (action) el.querySelector('button').onclick = () => {
+    action.fn();
+    el.classList.remove('show');
+  };
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), action ? 5000 : 2500);
+}
+
+// ── Export / import ──────────────────────────────────────────
+function exportJson() {
+  const blob = new Blob([JSON.stringify({ app: 'task-keeper', exportedAt: new Date().toISOString(), contexts: data.contexts, tasks: data.tasks }, null, 2)], {
+    type: 'application/json',
+  });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `task-keeper-${today()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+async function importJson(file) {
+  try {
+    const json = JSON.parse(await file.text());
+    const tasks = Array.isArray(json.tasks) ? json.tasks : [];
+    const incoming = normalizeContexts(json.contexts || []);
+    const merged = [...data.contexts];
+    incoming.forEach((c) => {
+      if (!merged.some((m) => m.id === c.id)) merged.push(c);
+    });
+    store.saveContexts(merged);
+    tasks.forEach((t) => store.addTask(normalizeTask({ ...t, id: t.id || newId() })));
+    toast(`Imported ${tasks.length} task(s)`);
+  } catch (e) {
+    toast(`Import failed: ${e.message}`);
+  }
+}
+
+// ── Events ───────────────────────────────────────────────────
+function setView(v) {
+  ui.view = v;
+  ls.set('tk.view', v);
+  closePopover();
+  render();
+  window.scrollTo(0, 0);
+}
+
+function bindChrome() {
+  $$('.tabs [data-view]').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+
+  $('#fab').addEventListener('click', () => {
+    if (!store) return;
+    openEditor(null, ui.view === 'day' ? { pinnedDates: [ui.day], status: 'scheduled', anchor: ui.day } : {});
+  });
+
+  $('#account').addEventListener('click', (e) => {
+    const items = [];
+    if (auth && user) items.push(`<div class="pop-info">${esc(user.email || user.displayName || '')}</div>`);
+    if (!auth) items.push(`<div class="pop-info">Local mode: data lives in this browser only.<br>Add your Firebase config to sync.</div>`);
+    items.push('<button data-acc="export">Export JSON</button>', '<button data-acc="import">Import JSON</button>');
+    if (auth && user) items.push('<button data-acc="signout">Sign out</button>');
+    openPopover(e.currentTarget, items.join(''), (b) => {
+      if (b.dataset.acc === 'export') exportJson();
+      if (b.dataset.acc === 'import') $('#import-file').click();
+      if (b.dataset.acc === 'signout') auth.signOut();
+    });
+    e.stopPropagation();
+  });
+  $('#import-file').addEventListener('change', (e) => {
+    const f = e.target.files[0];
+    if (f) importJson(f);
+    e.target.value = '';
+  });
+
+  // Context bar
+  $('#ctxbar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-action]');
+    if (!b) return;
+    if (b.dataset.action === 'ctx') {
+      ui.ctx = b.dataset.ctx;
+      ls.set('tk.ctx', ui.ctx);
+      render();
+    }
+    if (b.dataset.action === 'manage-contexts') openContexts();
+  });
+
+  // Main view: delegated actions
+  const view = $('#view');
+  view.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-action]');
+    if (!b) return;
+    const { action, id, date } = b.dataset;
+    switch (action) {
+      case 'sign-in':
+        auth.signIn().catch((err) => toast(`Sign-in failed: ${err.code || err.message}`));
+        break;
+      case 'open':
+        openEditor(id);
+        break;
+      case 'toggle-done':
+        toggleDone(id);
+        break;
+      case 'status-menu':
+        e.stopPropagation();
+        openPopover(
+          b,
+          STATUSES.map(
+            (s) => `<button data-s="${s}" class="${taskById(id)?.status === s ? 'on' : ''}"><span class="sdot s-${s}"></span>${STATUS_LABELS[s]}</button>`,
+          ).join(''),
+          (x) => setStatus(id, x.dataset.s),
+        );
+        break;
+      case 'toggle-filter': {
+        const s = b.dataset.status;
+        ui.statuses = ui.statuses.includes(s) ? ui.statuses.filter((x) => x !== s) : [...ui.statuses, s];
+        ls.set('tk.statuses', ui.statuses);
+        render();
+        break;
+      }
+      case 'goto-day':
+        ui.day = date;
+        if (ui.view !== 'day') setView('day');
+        else render();
+        break;
+      case 'day-shift':
+        ui.day = addDays(ui.day, Number(b.dataset.n));
+        render();
+        break;
+      case 'day-today':
+        ui.day = today();
+        render();
+        break;
+      case 'cal-shift':
+        ui.month = addMonths(ui.month, Number(b.dataset.n));
+        render();
+        break;
+      case 'cal-today':
+        ui.month = today().slice(0, 7);
+        render();
+        break;
+      case 'unpin':
+        unpinDay(id, date);
+        break;
+      case 'pin-day':
+        pinDay(id, date);
+        break;
+      case 'pick-existing':
+        openPicker();
+        break;
+    }
+  });
+
+  view.addEventListener('submit', (e) => {
+    const form = e.target.closest('[data-form="quick-add"]');
+    if (!form) return;
+    e.preventDefault();
+    const input = form.querySelector('input');
+    const { title, context } = parseQuick(input.value);
+    if (!title) return;
+    const ctx = context ?? (ui.ctx !== 'all' && ui.ctx !== 'none' ? ui.ctx : '');
+    const isDay = form.dataset.mode === 'day';
+    store.addTask({ title, context: ctx, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
+    ui.drafts[input.id] = '';
+    input.value = '';
+    if (context && ui.ctx !== 'all' && context !== ui.ctx) toast(`Added to ${ctxById(context)?.name}`);
+  });
+
+  view.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'search') {
+      ui.search = t.value;
+      render();
+    } else if (t.dataset.keep !== undefined) ui.drafts[t.id] = t.value;
+  });
+
+  // Calendar drag & drop (desktop)
+  view.addEventListener('dragstart', (e) => {
+    const chip = e.target.closest('.cal-chip');
+    if (!chip) return;
+    e.dataTransfer.setData('text/plain', JSON.stringify({ id: chip.dataset.id, from: chip.dataset.from }));
+    e.dataTransfer.effectAllowed = 'copyMove';
+    chip.classList.add('dragging');
+  });
+  view.addEventListener('dragend', (e) => e.target.closest?.('.cal-chip')?.classList.remove('dragging'));
+  view.addEventListener('dragover', (e) => {
+    const cell = e.target.closest('[data-drop]');
+    if (!cell) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = e.altKey || e.ctrlKey || e.metaKey ? 'copy' : 'move';
+    $$('.cal-cell.drop').forEach((c) => c !== cell && c.classList.remove('drop'));
+    cell.classList.add('drop');
+  });
+  view.addEventListener('dragleave', (e) => {
+    const cell = e.target.closest('[data-drop]');
+    if (cell && !cell.contains(e.relatedTarget)) cell.classList.remove('drop');
+  });
+  view.addEventListener('drop', (e) => {
+    const cell = e.target.closest('[data-drop]');
+    if (!cell) return;
+    e.preventDefault();
+    cell.classList.remove('drop');
+    try {
+      const { id, from } = JSON.parse(e.dataTransfer.getData('text/plain'));
+      moveDay(id, from, cell.dataset.drop, e.altKey || e.ctrlKey || e.metaKey);
+    } catch {}
+  });
+
+  // Dialogs
+  const editor = $('#editor');
+  editor.addEventListener('click', (e) => {
+    if (e.target === editor) return closeEditor(); // backdrop
+    onEditorClick(e);
+  });
+  editor.addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveEditor();
+  });
+  editor.addEventListener('close', () => (ed = null));
+  editor.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      saveEditor();
+    }
+  });
+
+  const cx = $('#contexts');
+  cx.addEventListener('click', (e) => (e.target === cx ? cx.close() : onContextsClick(e)));
+  cx.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.dataset.cxName !== undefined) ctxDraft[Number(t.dataset.cxName)].name = t.value;
+    if (t.dataset.cxColor !== undefined) ctxDraft[Number(t.dataset.cxColor)].color = t.value;
+  });
+  cx.addEventListener('submit', (e) => {
+    e.preventDefault();
+    store.saveContexts(ctxDraft.filter((c) => c.name.trim()).map((c) => ({ ...c, name: c.name.trim() })));
+    cx.close();
+  });
+
+  const picker = $('#picker');
+  picker.addEventListener('click', (e) => {
+    if (e.target === picker || e.target.closest('[data-pick-close]')) return picker.close();
+    const row = e.target.closest('[data-pick]');
+    if (row) {
+      pinDay(row.dataset.pick, ui.day);
+      toast('Pinned');
+      picker.close();
+    }
+  });
+  picker.addEventListener('input', (e) => {
+    if (e.target.id === 'pick-q') {
+      ui.pickQ = e.target.value;
+      renderPicker();
+    }
+  });
+
+  // Global
+  document.addEventListener('click', (e) => {
+    if (pop && !pop.contains(e.target)) closePopover();
+  });
+  window.addEventListener('scroll', closePopover, { passive: true });
+  window.addEventListener('resize', closePopover);
+
+  document.addEventListener('keydown', (e) => {
+    if (!store || document.querySelector('dialog[open]')) return;
+    const tag = e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Escape') closePopover();
+    if (e.key === 'n') {
+      e.preventDefault();
+      $('#fab').click();
+    }
+    if (e.key === '1') setView('tasks');
+    if (e.key === '2') setView('day');
+    if (e.key === '3') setView('calendar');
+    if (e.key === 't') {
+      ui.day = today();
+      ui.month = ui.day.slice(0, 7);
+      render();
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const n = e.key === 'ArrowLeft' ? -1 : 1;
+      if (ui.view === 'day') ui.day = addDays(ui.day, n);
+      else if (ui.view === 'calendar') ui.month = addMonths(ui.month, n);
+      else return;
+      render();
+    }
+  });
+
+  // Roll over to the new day if the app stays open past midnight
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const t = today();
+    if (t !== lastToday) {
+      if (ui.day === lastToday) ui.day = t;
+      lastToday = t;
+      render();
+    }
+  });
+
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+boot();
