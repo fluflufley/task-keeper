@@ -10,6 +10,7 @@ A small personal task app: tasks with a **context** and a **status**, which you 
 - **Pin to several days**: in the task editor, tap as many days as you like on the mini calendar.
 - **Contexts** (Home, Work, Computer, Errands… editable, with colours): a task can have **several contexts** (or none). The chip bar at the top filters *every* view to one context, showing every task that has it. New tasks take the selected context. In quick-add you can type `@phone @errands call the bank` to set them inline.
 - **Sub-contexts** (e.g. *Friends › Dana*): selecting **Friends** shows tasks for all friends; a second row then lets you narrow to one friend. Sub-contexts with no open tasks are hidden from that row (use **＋** to show them or create a new one), so you can keep many without clutter. Create them on the fly with `@friends/dana` in quick-add, **＋ New** in the editor, or **Edit** → *Add under…*, which also has a one-click *Remove sub-contexts with no open tasks*.
+- **Urgent**: flag a task as urgent (the **! Urgent** button in the editor, the status menu on any task, or type `!` in quick-add). Urgent tasks are highlighted in red and listed first everywhere; the Tasks view gathers open urgent tasks in an *Urgent* group at the top.
 - **Statuses**: `To do`, `WIP`, `Scheduled`, `Done`. *Scheduled* means pinned to today or a later day: pinning a *To do* task to an upcoming day makes it *Scheduled*, and once all its pinned days are in the past (or you remove them) it goes back to *To do* automatically. Past pins are kept, so it still shows under *Carried over* on today.
 - Undo for delete / done / unpin, offline support, dark mode, installable on your phone's home screen, JSON export/import (account menu, top right).
 - Keyboard (desktop): `N` new task · `1` `2` `3` switch views · `T` today · `←` `→` previous/next day or month · `Ctrl/⌘+Enter` save in editor.
@@ -81,6 +82,7 @@ users/{uid}/tasks/{taskId}
   status: "todo" | "wip" | "scheduled" | "done"
   contexts: string[]         // context ids ([] = none)
   pinnedDates: string[]      // ["2026-12-14", "2026-12-16"] — local dates
+  urgent: boolean
   createdAt, updatedAt: number (ms)
   completedAt: number | null
 

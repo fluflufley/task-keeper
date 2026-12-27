@@ -119,6 +119,9 @@ function askSub(pid) {
 }
 const taskById = (id) => data.tasks.find((t) => t.id === id);
 const STATUS_ORDER = { wip: 0, todo: 1, scheduled: 2, done: 3 };
+/** Sort helper: urgent tasks first. */
+const byUrgent = (a, b) => (b.urgent ? 1 : 0) - (a.urgent ? 1 : 0);
+const URGENT_BADGE = '<span class="urgent-badge" title="Urgent" aria-label="Urgent">!</span>';
 const nextPin = (t) => t.pinnedDates.find((d) => d >= today()) || null;
 
 // ── Boot ─────────────────────────────────────────────────────
@@ -279,12 +282,12 @@ function dateChips(t) {
 }
 
 function taskRow(t, opts = {}) {
-  return `<li class="task s-${t.status}" style="--c:${esc(ctxColor(t))}">
+  return `<li class="task s-${t.status} ${t.urgent ? 'urgent' : ''}" style="--c:${esc(ctxColor(t))}">
     <button class="check" data-action="toggle-done" data-id="${t.id}" aria-label="${
       t.status === 'done' ? 'Mark not done' : 'Mark done'
     }"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>
     <div class="task-main" data-action="open" data-id="${t.id}">
-      <div class="task-title">${esc(t.title)}</div>
+      <div class="task-title">${t.urgent ? URGENT_BADGE : ''}${esc(t.title)}</div>
       <div class="task-meta">
         ${ctxTags(t, ui.ctx)}
         ${opts.dates === false ? '' : dateChips(t)}
@@ -322,6 +325,8 @@ function viewTasks() {
   const pool = data.tasks.filter(inCtx).filter((t) => !q || t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q));
   const by = Object.fromEntries(STATUSES.map((s) => [s, []]));
   pool.forEach((t) => by[t.status].push(t));
+  // Open urgent tasks get their own group at the top (still subject to the status filters)
+  const urgent = pool.filter((t) => t.urgent && t.status !== 'done' && ui.statuses.includes(t.status));
 
   const sortOpen = (a, b) => {
     const na = nextPin(a),
@@ -330,6 +335,8 @@ function viewTasks() {
     return b.createdAt - a.createdAt;
   };
   ['wip', 'todo', 'scheduled'].forEach((s) => by[s].sort(sortOpen));
+  urgent.sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || sortOpen(a, b));
+  const notUrgent = (l) => l.filter((t) => !t.urgent);
   by.done.sort((a, b) => (b.completedAt || b.updatedAt) - (a.completedAt || a.updatedAt));
 
   const filters = ['wip', 'todo', 'scheduled', 'done']
@@ -342,13 +349,15 @@ function viewTasks() {
     .join('');
 
   const shown = ['wip', 'todo', 'scheduled', 'done'].filter((s) => ui.statuses.includes(s));
-  const body = shown.map((s) => section(STATUS_LABELS[s], s === 'done' ? by.done.slice(0, 200) : by[s])).join('');
+  const body =
+    section('Urgent', urgent, { cls: 'urgent-group' }) +
+    shown.map((s) => section(STATUS_LABELS[s], s === 'done' ? by.done.slice(0, 200) : notUrgent(by[s]))).join('');
 
   return `<div class="pane">
     <div class="pane-head">
       <h2>All tasks${esc(ctxHint())}</h2>
     </div>
-    ${quickAdd('qa-tasks', `Add a task${ctxHint()}…  (tip: @home @phone)`, 'tasks')}
+    ${quickAdd('qa-tasks', `Add a task${ctxHint()}…  (tip: @home  ! = urgent)`, 'tasks')}
     <div class="toolbar">
       <div class="filters">${filters}</div>
       <input id="search" class="search" type="search" placeholder="Search" value="${esc(ui.search)}" autocomplete="off" />
@@ -375,14 +384,14 @@ function viewDay() {
   }).join('');
 
   const pinned = pool.filter((t) => t.pinnedDates.includes(d));
-  const open = pinned.filter((t) => t.status !== 'done').sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.createdAt - b.createdAt);
+  const open = pinned.filter((t) => t.status !== 'done').sort((a, b) => byUrgent(a, b) || STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.createdAt - b.createdAt);
   const done = pinned.filter((t) => t.status === 'done');
 
   let carry = [];
   let wip = [];
   if (d === t0) {
-    carry = pool.filter((t) => t.status !== 'done' && t.pinnedDates.length && t.pinnedDates.every((x) => x < t0));
-    wip = pool.filter((t) => t.status === 'wip' && !t.pinnedDates.includes(d) && !carry.includes(t));
+    carry = pool.filter((t) => t.status !== 'done' && t.pinnedDates.length && t.pinnedDates.every((x) => x < t0)).sort(byUrgent);
+    wip = pool.filter((t) => t.status === 'wip' && !t.pinnedDates.includes(d) && !carry.includes(t)).sort(byUrgent);
   }
   const unpinBtn = (t) => ({
     dates: t.pinnedDates.length > 1,
@@ -439,7 +448,9 @@ function viewCalendar() {
     if (!inCtx(t)) continue;
     for (const d of t.pinnedDates) (byDate[d] ||= []).push(t);
   }
-  Object.values(byDate).forEach((l) => l.sort((a, b) => (a.status === 'done') - (b.status === 'done') || STATUS_ORDER[a.status] - STATUS_ORDER[b.status]));
+  Object.values(byDate).forEach((l) =>
+    l.sort((a, b) => (a.status === 'done') - (b.status === 'done') || byUrgent(a, b) || STATUS_ORDER[a.status] - STATUS_ORDER[b.status]),
+  );
 
   const head = weekdayNames().map((n) => `<div class="cal-wd">${esc(n)}</div>`).join('');
   let grid = '';
@@ -451,7 +462,7 @@ function viewCalendar() {
     const chips = list
       .slice(0, MAX)
       .map((t) => {
-        return `<div class="cal-chip s-${t.status}" draggable="true" data-action="open" data-id="${t.id}" data-from="${d}" style="--c:${esc(ctxColor(t, '#9a9a9a'))}" title="${esc(t.title)}">${esc(t.title)}</div>`;
+        return `<div class="cal-chip s-${t.status} ${t.urgent ? 'urgent' : ''}" draggable="true" data-action="open" data-id="${t.id}" data-from="${d}" style="--c:${esc(ctxColor(t, '#9a9a9a'))}" title="${esc(t.title)}${t.urgent ? ' (urgent)' : ''}">${t.urgent ? '<b class="u">!</b>' : ''}${esc(t.title)}</div>`;
       })
       .join('');
     const dots = list
@@ -497,7 +508,7 @@ function calSidePanel(sel) {
     .filter((t) => mode === 'all' || t.status !== 'done')
     .filter((t) => mode !== 'unplanned' || !t.pinnedDates.some((d) => d >= t0))
     .filter((t) => !q || t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q))
-    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
+    .sort((a, b) => byUrgent(a, b) || STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
   const modes = [
     ['unplanned', 'Unplanned'],
     ['open', 'Open'],
@@ -507,9 +518,9 @@ function calSidePanel(sel) {
     .join('');
   const items = list
     .map(
-      (t) => `<li class="side-task s-${t.status} ${sel?.id === t.id ? 'sel' : ''}" draggable="true" data-action="cal-select" data-id="${t.id}" style="--c:${esc(ctxColor(t))}">
+      (t) => `<li class="side-task s-${t.status} ${t.urgent ? 'urgent' : ''} ${sel?.id === t.id ? 'sel' : ''}" draggable="true" data-action="cal-select" data-id="${t.id}" style="--c:${esc(ctxColor(t))}">
         <div class="side-body">
-          <div class="side-title">${esc(t.title)}</div>
+          <div class="side-title">${t.urgent ? URGENT_BADGE : ''}${esc(t.title)}</div>
           <div class="task-meta">${ctxTags(t, ui.ctx)}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</div>
         </div>
         <button class="icon-btn" data-action="open" data-id="${t.id}" title="Edit" aria-label="Edit">✎</button>
@@ -538,6 +549,10 @@ function setStatus(id, status) {
   const t = taskById(id);
   if (!t || t.status === status) return;
   store.updateTask(id, statusPatch(t, status));
+}
+function toggleUrgent(id) {
+  const t = taskById(id);
+  if (t) store.updateTask(id, { urgent: !t.urgent });
 }
 function toggleDone(id) {
   const t = taskById(id);
@@ -605,7 +620,12 @@ function deleteTask(id) {
 function parseQuick(text) {
   // "@work @phone call the bank" → contexts [work, phone]
   const contexts = [];
+  let urgent = false;
   const title = text
+    .replace(/(^|\s)!(urgent)?(?=\s|$)/gi, (m, sp) => {
+      urgent = true; // "call the bank !" or "!urgent call the bank"
+      return sp;
+    })
     .replace(/(^|\s)@(\S+)/g, (m, sp, name) => {
       const norm = (s) => s.toLowerCase().replace(/[\s_]+/g, '');
       const find = (n, list) => list.find((x) => norm(x.name) === norm(n) || x.id === n.toLowerCase());
@@ -632,11 +652,11 @@ function parseQuick(text) {
     })
     .replace(/\s+/g, ' ')
     .trim();
-  return { title, contexts };
+  return { title, contexts, urgent };
 }
 
 /** The title without any @context tokens (no side effects) — used to skip empty quick-adds. */
-parseQuick.dry = (text) => text.replace(/(^|\s)@\S+/g, ' ').trim();
+parseQuick.dry = (text) => text.replace(/(^|\s)(@\S+|!(urgent)?(?=\s|$))/gi, ' ').trim();
 
 // ── Popover (status menu, account menu) ─────────────────────
 let pop = null;
@@ -690,7 +710,7 @@ function openEditor(id, preset = {}) {
       </div>
       <input id="ed-title" class="title-input" placeholder="What needs doing?" value="${esc(draft.title)}" autocomplete="off" required />
       <textarea id="ed-notes" placeholder="Notes" rows="3">${esc(draft.notes)}</textarea>
-      <label class="field-label">Status</label>
+      <div class="field-row"><label class="field-label">Status</label><span id="ed-urgent"></span></div>
       <div class="seg" id="ed-status"></div>
       <label class="field-label">Contexts</label>
       <div class="ctx-pick" id="ed-ctx"></div>
@@ -715,6 +735,7 @@ function renderEditorDynamic() {
   if (!ed) return;
   const dlg = $('#editor');
   const d = ed.draft;
+  $('#ed-urgent', dlg).innerHTML = `<button type="button" class="urgent-toggle ${d.urgent ? 'on' : ''}" data-ed="urgent" aria-pressed="${!!d.urgent}">! Urgent</button>`;
   $('#ed-status', dlg).innerHTML = STATUSES.map(
     (s) => `<button type="button" class="s-${s} ${d.status === s ? 'on' : ''}" data-ed="status" data-status="${s}">${STATUS_LABELS[s]}</button>`,
   ).join('');
@@ -788,6 +809,10 @@ function onEditorClick(e) {
       d.status = b.dataset.status;
       renderEditorDynamic();
       break;
+    case 'urgent':
+      d.urgent = !d.urgent;
+      renderEditorDynamic();
+      break;
     case 'toggle-ctx': {
       const c = ctxById(b.dataset.ctx);
       if (!c) break;
@@ -848,6 +873,7 @@ function saveEditor() {
     const t = taskById(ed.id);
     const patch = {
       title: d.title,
+      urgent: !!d.urgent,
       notes: d.notes,
       contexts: d.contexts.filter(ctxById),
       pinnedDates: d.pinnedDates,
@@ -958,11 +984,11 @@ function renderPicker() {
   const q = (ui.pickQ || '').toLowerCase();
   const list = data.tasks
     .filter((t) => inCtx(t) && t.status !== 'done' && !t.pinnedDates.includes(d) && (!q || t.title.toLowerCase().includes(q)))
-    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
+    .sort((a, b) => byUrgent(a, b) || STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.createdAt - a.createdAt);
   const rows = list
     .map((t) => {
       return `<li><button type="button" class="pick-row" data-pick="${t.id}" style="--c:${esc(ctxColor(t))}">
-        <span class="pick-title">${esc(t.title)}</span>
+        <span class="pick-title">${t.urgent ? URGENT_BADGE : ''}${esc(t.title)}</span>
         <span class="task-meta">${ctxTags(t)}<span class="status-pill s-${t.status}">${STATUS_LABELS[t.status]}</span>${dateChips(t)}</span>
       </button></li>`;
     })
@@ -1114,8 +1140,9 @@ function bindChrome() {
           b,
           STATUSES.map(
             (s) => `<button data-s="${s}" class="${taskById(id)?.status === s ? 'on' : ''}"><span class="sdot s-${s}"></span>${STATUS_LABELS[s]}</button>`,
-          ).join(''),
-          (x) => setStatus(id, x.dataset.s),
+          ).join('') +
+            `<div class="pop-sep"></div><button data-u="1" class="pop-urgent">${taskById(id)?.urgent ? '✕ Not urgent' : '! Mark urgent'}</button>`,
+          (x) => (x.dataset.u ? toggleUrgent(id) : setStatus(id, x.dataset.s)),
         );
         break;
       case 'toggle-filter': {
@@ -1191,12 +1218,12 @@ function bindChrome() {
     if (!parseQuick.dry(raw)) return;
     ui.drafts[input.id] = '';
     input.value = '';
-    const { title, contexts } = parseQuick(raw);
+    const { title, contexts, urgent } = parseQuick(raw);
     if (!title) return;
     const current = ui.ctx !== 'all' && ui.ctx !== 'none' ? [ui.ctx] : [];
     const ctxs = contexts.length ? contexts : current;
     const isDay = form.dataset.mode === 'day';
-    store.addTask({ title, contexts: ctxs, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
+    store.addTask({ title, contexts: ctxs, urgent, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
     ui.drafts[input.id] = '';
     input.value = '';
     if (current.length && contexts.length && !contexts.includes(ui.ctx))

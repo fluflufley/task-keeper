@@ -189,6 +189,27 @@ kbd { font: 12px ui-monospace, monospace; padding: 1px 5px; border: 1px solid va
 .s-scheduled { --sc: var(--s-scheduled); }
 .s-done { --sc: var(--s-done); }
 
+/* Urgent */
+.urgent-badge {
+  display: inline-grid; place-items: center; width: 17px; height: 17px; margin-right: 7px; vertical-align: 1px;
+  border-radius: 5px; background: var(--danger); color: #fff; font-size: 12px; font-weight: 800; line-height: 1;
+}
+.task.urgent:not(.s-done) { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+.task.urgent:not(.s-done) .task-title { font-weight: 600; }
+.task.urgent.s-done .urgent-badge { opacity: .45; }
+.group.urgent-group h3 { color: var(--danger); }
+.group.urgent-group .task-list { box-shadow: var(--shadow), 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent); }
+.cal-chip.urgent:not(.s-done) { box-shadow: inset 0 0 0 1px var(--danger); font-weight: 600; }
+.cal-chip .u { color: var(--danger); margin-right: 3px; }
+.side-task.urgent:not(.s-done) { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+.side-task.urgent .side-title { font-weight: 600; }
+.pop-sep { height: 1px; background: var(--line); margin: 4px 0; }
+.popover .pop-urgent { color: var(--danger); font-weight: 600; }
+.field-row { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
+.field-row .field-label { margin-top: 0; }
+.urgent-toggle { padding: 4px 11px; border-radius: 999px; border: 1px solid var(--line); font-size: 13px; font-weight: 650; color: var(--muted); }
+.urgent-toggle.on { background: var(--danger); border-color: var(--danger); color: #fff; }
+
 /* Day view */
 .day-head { margin-bottom: 8px; }
 .week-strip { display: flex; align-items: center; gap: 4px; margin-bottom: 16px; }

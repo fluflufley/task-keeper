@@ -21,7 +21,7 @@ export function newId() {
 
 /** Task shape:
  *  { id, title, notes, status: todo|wip|scheduled|done, contexts: [contextId, ...],
- *    pinnedDates: ['YYYY-MM-DD', ...], createdAt, updatedAt, completedAt } */
+ *    pinnedDates: ['YYYY-MM-DD', ...], urgent: boolean, createdAt, updatedAt, completedAt } */
 export function normalizeTask(t = {}) {
   const now = Date.now();
   return {
@@ -36,6 +36,7 @@ export function normalizeTask(t = {}) {
     pinnedDates: Array.isArray(t.pinnedDates)
       ? [...new Set(t.pinnedDates.filter((d) => DATE_RE.test(d)))].sort()
       : [],
+    urgent: !!t.urgent,
     createdAt: Number(t.createdAt) || now,
     updatedAt: Number(t.updatedAt) || Number(t.createdAt) || now,
     completedAt: t.completedAt ? Number(t.completedAt) : null,
