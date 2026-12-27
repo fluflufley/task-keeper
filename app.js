@@ -159,6 +159,7 @@ function startStore(s) {
   store.subscribe((snap) => {
     data = snap;
     ready = true;
+    sweepPastScheduled();
     render();
     if (ed) renderEditorDynamic();
   });
@@ -541,18 +542,34 @@ function setStatus(id, status) {
 function toggleDone(id) {
   const t = taskById(id);
   if (!t) return;
-  if (t.status === 'done') setStatus(id, t.pinnedDates.length ? 'scheduled' : 'todo');
+  if (t.status === 'done') setStatus(id, hasUpcoming(t.pinnedDates) ? 'scheduled' : 'todo');
   else {
     setStatus(id, 'done');
     toast(`Done: ${t.title}`, { label: 'Undo', fn: () => store.updateTask(id, { status: t.status, completedAt: null }) });
   }
 }
-/** Pinning a "to do" task schedules it; removing the last pin un-schedules it. */
+/** "Scheduled" means pinned to today or a later day:
+ *  pinning a "to do" task to an upcoming day schedules it; once it has no upcoming day it's "to do" again. */
+const hasUpcoming = (dates) => dates.some((d) => d >= today());
 function withPins(t, pinnedDates) {
   const patch = { pinnedDates: [...new Set(pinnedDates)].sort() };
-  if (t.status === 'todo' && patch.pinnedDates.length && !t.pinnedDates.length) patch.status = 'scheduled';
-  if (t.status === 'scheduled' && !patch.pinnedDates.length) patch.status = 'todo';
+  const upcoming = hasUpcoming(patch.pinnedDates);
+  if (t.status === 'todo' && upcoming && !hasUpcoming(t.pinnedDates)) patch.status = 'scheduled';
+  if (t.status === 'scheduled' && !upcoming) patch.status = 'todo';
   return patch;
+}
+/** Scheduled tasks whose pinned days have all passed go back to "to do" (runs on load, on sync and at day change). */
+let sweeping = false;
+function sweepPastScheduled() {
+  if (!store || sweeping) return;
+  sweeping = true;
+  try {
+    for (const t of data.tasks) {
+      if (t.status === 'scheduled' && t.pinnedDates.length && !hasUpcoming(t.pinnedDates)) store.updateTask(t.id, { status: 'todo' });
+    }
+  } finally {
+    sweeping = false;
+  }
 }
 function pinDay(id, d) {
   const t = taskById(id);
@@ -1333,15 +1350,16 @@ function bindChrome() {
   });
 
   // Roll over to the new day if the app stays open past midnight
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return;
+  const checkDayChange = () => {
     const t = today();
-    if (t !== lastToday) {
-      if (ui.day === lastToday) ui.day = t;
-      lastToday = t;
-      render();
-    }
-  });
+    if (t === lastToday) return;
+    if (ui.day === lastToday) ui.day = t;
+    lastToday = t;
+    sweepPastScheduled();
+    render();
+  };
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && checkDayChange());
+  setInterval(checkDayChange, 60 * 1000);
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
