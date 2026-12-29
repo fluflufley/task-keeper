@@ -620,15 +620,20 @@ function deleteTask(id) {
 function parseQuick(text) {
   // "@work @phone call the bank" → contexts [work, phone]
   const contexts = [];
+  const unknown = [];
   let urgent = false;
   const title = text
     .replace(/(^|\s)!(urgent)?(?=\s|$)/gi, (m, sp) => {
       urgent = true; // "call the bank !" or "!urgent call the bank"
       return sp;
     })
-    .replace(/(^|\s)@(\S+)/g, (m, sp, name) => {
-      const norm = (s) => s.toLowerCase().replace(/[\s_]+/g, '');
-      const find = (n, list) => list.find((x) => norm(x.name) === norm(n) || x.id === n.toLowerCase());
+    .replace(/(^|\s)@(\S+)/g, (m, sp, rawName) => {
+      // "@home," / "@home." (keyboards often add punctuation) → "home"
+      const name = rawName.replace(/[.,;:!?)\]]+$/, '');
+      if (!name) return m;
+      // Match by the name you see only — never by internal id (renamed contexts keep their old id)
+      const norm = (s) => s.toLowerCase().replace(/[\s_-]+/g, '');
+      const find = (n, list) => list.find((x) => norm(x.name) === norm(n));
       let id = null;
       const [pName, sName] = name.split('/');
       if (sName !== undefined) {
@@ -648,11 +653,12 @@ function parseQuick(text) {
         if (!contexts.includes(id) && !(c && !c.parent && contexts.some((x) => ctxById(x)?.parent === id))) contexts.push(id);
         return sp;
       }
+      unknown.push(name);
       return m;
     })
     .replace(/\s+/g, ' ')
     .trim();
-  return { title, contexts, urgent };
+  return { title, contexts, urgent, unknown };
 }
 
 /** The title without any @context tokens (no side effects) — used to skip empty quick-adds. */
@@ -1218,16 +1224,18 @@ function bindChrome() {
     if (!parseQuick.dry(raw)) return;
     ui.drafts[input.id] = '';
     input.value = '';
-    const { title, contexts, urgent } = parseQuick(raw);
+    const { title, contexts, urgent, unknown } = parseQuick(raw);
     if (!title) return;
     const current = ui.ctx !== 'all' && ui.ctx !== 'none' ? [ui.ctx] : [];
-    const ctxs = contexts.length ? contexts : current;
+    // Only fall back to the selected context when no @context was typed at all
+    const ctxs = contexts.length || unknown.length ? contexts : current;
     const isDay = form.dataset.mode === 'day';
     store.addTask({ title, contexts: ctxs, urgent, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
     ui.drafts[input.id] = '';
     input.value = '';
-    if (current.length && contexts.length && !contexts.includes(ui.ctx))
-      toast(`Added to ${contexts.map((id) => ctxById(id)?.name).join(', ')}`);
+    if (unknown.length) toast(`No context called ${unknown.map((n) => '@' + n).join(', ')} — left it in the title`);
+    else if (current.length && contexts.length && !contexts.some((id) => id === ui.ctx || ctxById(id)?.parent === ui.ctx))
+      toast(`Added to ${contexts.map((id) => ctxLabel(ctxById(id))).join(', ')}`);
   });
 
   view.addEventListener('input', (e) => {
