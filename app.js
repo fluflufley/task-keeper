@@ -627,10 +627,10 @@ function parseQuick(text) {
       urgent = true; // "call the bank !" or "!urgent call the bank"
       return sp;
     })
-    .replace(/(^|\s)@(\S+)/g, (m, sp, rawName) => {
-      // "@home," / "@home." (keyboards often add punctuation) → "home"
+    .replace(/(^|\s)([@#])(\S+)/g, (m, sp, mark, rawName) => {
+      // "@home" and "#home" both work. "@home," / "#home." (keyboards often add punctuation) → "home"
       const name = rawName.replace(/[.,;:!?)\]]+$/, '');
-      if (!name) return m;
+      if (!name || (mark === '#' && /^\d+$/.test(name))) return m; // "#123" is a number, not a context
       // Match by the name you see only — never by internal id (renamed contexts keep their old id)
       const norm = (s) => s.toLowerCase().replace(/[\s_-]+/g, '');
       const find = (n, list) => list.find((x) => norm(x.name) === norm(n));
@@ -653,7 +653,7 @@ function parseQuick(text) {
         if (!contexts.includes(id) && !(c && !c.parent && contexts.some((x) => ctxById(x)?.parent === id))) contexts.push(id);
         return sp;
       }
-      unknown.push(name);
+      unknown.push(mark + name);
       return m;
     })
     .replace(/\s+/g, ' ')
@@ -661,8 +661,8 @@ function parseQuick(text) {
   return { title, contexts, urgent, unknown };
 }
 
-/** The title without any @context tokens (no side effects) — used to skip empty quick-adds. */
-parseQuick.dry = (text) => text.replace(/(^|\s)(@\S+|!(urgent)?(?=\s|$))/gi, ' ').trim();
+/** The title without any @/#context tokens (no side effects) — used to skip empty quick-adds. */
+parseQuick.dry = (text) => text.replace(/(^|\s)([@#](?!\d+(\s|$))\S+|!(urgent)?(?=\s|$))/gi, ' ').trim();
 
 // ── Popover (status menu, account menu) ─────────────────────
 let pop = null;
@@ -1233,7 +1233,7 @@ function bindChrome() {
     store.addTask({ title, contexts: ctxs, urgent, status: isDay ? 'scheduled' : 'todo', pinnedDates: isDay ? [ui.day] : [] });
     ui.drafts[input.id] = '';
     input.value = '';
-    if (unknown.length) toast(`No context called ${unknown.map((n) => '@' + n).join(', ')} — left it in the title`);
+    if (unknown.length) toast(`No context called ${unknown.join(', ')} — left it in the title`);
     else if (current.length && contexts.length && !contexts.some((id) => id === ui.ctx || ctxById(id)?.parent === ui.ctx))
       toast(`Added to ${contexts.map((id) => ctxLabel(ctxById(id))).join(', ')}`);
   });
